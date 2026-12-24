@@ -14,7 +14,7 @@
       </div>
       <div>
         <h1>BBB Extension</h1>
-        <p class="subtitle">Ableton Live Radial Menu & Bridge Utility v0.5.0</p>
+        <p class="subtitle">Ableton Live Radial Menu & Bridge Utility v0.5.1</p>
       </div>
     </div>
     <div class="topbar-actions">
@@ -33,7 +33,7 @@
       <div class="panel-header">
         <h2>원형 메뉴 배치 프리뷰</h2>
         <div class="header-actions">
-          <span class="hint">슬롯 클릭 → 편집·위치 이동</span>
+          <span class="hint">클릭: 편집 · 드래그: 위치 교체</span>
           <button id="btn-mode-add" class="btn-mini-outline">+ 직접 추가</button>
         </div>
       </div>
@@ -58,8 +58,6 @@
           </div>
           <div id="edit-only-controls" class="edit-controls" style="display:none;">
             <button type="button" id="btn-test-slot" class="icon-pill-btn accent" title="Ableton 현재 선택 트랙에 즉시 로드 테스트">테스트 로드</button>
-            <button type="button" id="btn-rot-ccw" class="icon-pill-btn" title="반시계 방향으로 한 칸 이동">◀</button>
-            <button type="button" id="btn-rot-cw" class="icon-pill-btn" title="시계 방향으로 한 칸 이동">▶</button>
             <button type="button" id="btn-del-slot" class="icon-pill-btn danger" title="이 슬롯 삭제">삭제</button>
           </div>
         </div>
@@ -205,6 +203,10 @@
     </section>
   </main>
 
+  <div id="drag-ghost" class="drag-ghost" aria-hidden="true">
+    <span id="drag-ghost-dot" class="item-dot"></span>
+    <span id="drag-ghost-label"></span>
+  </div>
   <div id="toast" class="toast"></div>
   <script src="settings.js"></script>
 </body>

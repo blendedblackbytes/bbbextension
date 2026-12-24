@@ -43,6 +43,7 @@ let collectionsReport = null;
 let selectedColorTag = "all";
 let bridgeStatus = null;
 let toastTimer = null;
+let dragState = null;
 
 // DOM refs
 const bridgeStatusPill = document.getElementById("bridge-status-pill");
@@ -57,13 +58,14 @@ const previewSvg = document.getElementById("preview-svg");
 const previewHub = document.getElementById("preview-hub");
 const previewHubTitle = document.getElementById("preview-hub-title");
 const previewHubClock = document.getElementById("preview-hub-clock");
+const dragGhost = document.getElementById("drag-ghost");
+const dragGhostDot = document.getElementById("drag-ghost-dot");
+const dragGhostLabel = document.getElementById("drag-ghost-label");
 const btnModeAdd = document.getElementById("btn-mode-add");
 const editorBadge = document.getElementById("editor-badge");
 const editorClockHint = document.getElementById("editor-clock-hint");
 const editOnlyControls = document.getElementById("edit-only-controls");
 const btnTestSlot = document.getElementById("btn-test-slot");
-const btnRotCcw = document.getElementById("btn-rot-ccw");
-const btnRotCw = document.getElementById("btn-rot-cw");
 const btnDelSlot = document.getElementById("btn-del-slot");
 const slotForm = document.getElementById("slot-form");
 const inputLabel = document.getElementById("input-label");
@@ -203,7 +205,7 @@ async function refreshBridgeStatus(showFeedback = false) {
 }
 
 // =========================================================================
-// SVG Geometry for Live Interactive Radial Preview
+// SVG Geometry & Drag-and-Drop Reordering for Live Radial Preview
 // =========================================================================
 
 const CX = 180;
@@ -242,6 +244,110 @@ function describeFullDonut(cx, cy, rIn, rOut) {
     "Z",
   ].join(" ");
 }
+
+function getWheelSlotAtPoint(clientX, clientY, count) {
+  if (count < 2) return null;
+  const rect = previewSvg.getBoundingClientRect();
+  if (!rect.width || !rect.height) return null;
+  const cx = rect.left + rect.width / 2;
+  const cy = rect.top + rect.height / 2;
+  const dx = clientX - cx;
+  const dy = clientY - cy;
+  const dist = Math.hypot(dx, dy);
+
+  // Inside center hub or far outside wheel -> cancel drop
+  if (dist < rect.width * 0.125 || dist > rect.width * 0.62) {
+    return null;
+  }
+
+  const deg = ((Math.atan2(dy, dx) * 180) / Math.PI + 90 + 360) % 360;
+  const step = 360 / count;
+  const shifted = (deg + step / 2) % 360;
+  return Math.floor(shifted / step) % count;
+}
+
+function updateDragVisuals(clientX, clientY) {
+  if (!dragState || !dragState.dragging) return;
+  const count = config.items.length;
+
+  dragGhost.style.left = `${clientX}px`;
+  dragGhost.style.top = `${clientY}px`;
+
+  const targetIdx = getWheelSlotAtPoint(clientX, clientY, count);
+  dragState.targetIdx = targetIdx;
+
+  previewSvg.querySelectorAll(".p-slice").forEach((el) => {
+    const elIdx = Number(el.dataset.idx);
+    el.classList.toggle(
+      "drop-target",
+      targetIdx !== null && targetIdx !== dragState.fromIdx && elIdx === targetIdx
+    );
+  });
+
+  previewHub.classList.add("active-slot");
+  if (targetIdx !== null && targetIdx !== dragState.fromIdx) {
+    previewHubTitle.textContent = `#${dragState.fromIdx + 1} ↔ #${targetIdx + 1}`;
+    previewHubClock.textContent = "놓아서 위치 교체";
+  } else if (targetIdx === dragState.fromIdx) {
+    previewHubTitle.textContent = dragState.item.label;
+    previewHubClock.textContent = "다른 슬롯으로 드래그";
+  } else {
+    previewHubTitle.textContent = "이동 취소";
+    previewHubClock.textContent = "슬롯 위에 놓으세요";
+  }
+}
+
+function clearDragVisuals() {
+  document.body.classList.remove("is-dragging-slot");
+  dragGhost.classList.remove("visible");
+  previewSvg.querySelectorAll(".p-slice").forEach((el) => {
+    el.classList.remove("dragging-source", "drop-target");
+  });
+}
+
+window.addEventListener("pointermove", (e) => {
+  if (!dragState) return;
+  const moved = Math.hypot(e.clientX - dragState.startX, e.clientY - dragState.startY);
+  if (!dragState.dragging && moved >= 6) {
+    dragState.dragging = true;
+    document.body.classList.add("is-dragging-slot");
+    dragGhostDot.style.background = dragState.item.color || "#e4e4e7";
+    dragGhostLabel.textContent = dragState.item.label;
+    dragGhost.classList.add("visible");
+    const srcSlice = previewSvg.querySelector(`.p-slice[data-idx="${dragState.fromIdx}"]`);
+    if (srcSlice) srcSlice.classList.add("dragging-source");
+  }
+  if (dragState.dragging) {
+    updateDragVisuals(e.clientX, e.clientY);
+  }
+});
+
+function finishDrag(applyDrop) {
+  if (!dragState) return;
+  const st = dragState;
+  dragState = null;
+  clearDragVisuals();
+
+  if (!st.dragging) {
+    selectSlot(st.fromIdx);
+    return;
+  }
+
+  const n = config.items.length;
+  if (applyDrop && st.targetIdx !== null && st.targetIdx !== st.fromIdx && st.targetIdx < n) {
+    [config.items[st.fromIdx], config.items[st.targetIdx]] = [
+      config.items[st.targetIdx],
+      config.items[st.fromIdx],
+    ];
+    selectedSlot = st.targetIdx;
+    persistConfig(`슬롯 #${st.fromIdx + 1} ↔ #${st.targetIdx + 1} 위치 교체됨`);
+  } else {
+    renderRadialPreview();
+  }
+}
+
+window.addEventListener("pointerup", () => finishDrag(true));
+window.addEventListener("pointercancel", () => finishDrag(false));
 
 function renderRadialPreview() {
   const items = config.items || [];
@@ -294,6 +400,7 @@ function renderRadialPreview() {
     const item = items[0];
     const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
     g.setAttribute("class", "p-slice" + (selectedSlot === 0 ? " selected" : ""));
+    g.dataset.idx = "0";
 
     const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
     path.setAttribute("d", describeFullDonut(CX, CY, R_IN, R_OUT));
@@ -333,7 +440,8 @@ function renderRadialPreview() {
     const midAngle = (startAngle + endAngle) / 2;
 
     const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
-    g.setAttribute("class", "p-slice" + (selectedSlot === idx ? " selected" : ""));
+    g.setAttribute("class", "p-slice draggable" + (selectedSlot === idx ? " selected" : ""));
+    g.dataset.idx = String(idx);
 
     const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
     path.setAttribute("d", describeArcSlice(CX, CY, R_IN, R_OUT, startAngle, endAngle));
@@ -364,7 +472,19 @@ function renderRadialPreview() {
     text.textContent = truncateLabel(item.label, maxChars);
     g.appendChild(text);
 
-    g.addEventListener("click", () => selectSlot(idx));
+    g.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      dragState = {
+        fromIdx: idx,
+        startX: e.clientX,
+        startY: e.clientY,
+        dragging: false,
+        targetIdx: null,
+        item,
+      };
+    });
+
     previewSvg.appendChild(g);
   });
 }
@@ -396,8 +516,6 @@ function syncEditorForm() {
     const extra = item.dev_id ? " · ID 연동됨" : "";
     editorClockHint.textContent = clockDirectionLabel(selectedSlot, count) + extra;
     editOnlyControls.style.display = "flex";
-    btnRotCcw.disabled = count < 2;
-    btnRotCw.disabled = count < 2;
     inputLabel.value = item.label || "";
     inputQuery.value = item.search_query || "";
     inputIndex.value = String(item.result_index || 1);
@@ -443,7 +561,25 @@ async function persistConfig(msg) {
   }
 }
 
-function addPluginFromList({
+function removePluginAt(idx) {
+  if (idx < 0 || idx >= config.items.length) return;
+  const removed = config.items.splice(idx, 1)[0];
+  if (config.items.length === 0) {
+    selectedSlot = null;
+    inputLabel.value = "";
+    inputQuery.value = "";
+    inputIndex.value = "1";
+  } else if (selectedSlot !== null) {
+    if (selectedSlot === idx) {
+      selectedSlot = Math.min(idx, config.items.length - 1);
+    } else if (idx < selectedSlot) {
+      selectedSlot -= 1;
+    }
+  }
+  persistConfig(`'${removed.label}' 메뉴에서 제거됨`);
+}
+
+function togglePluginFromList({
   label,
   search_query,
   result_index = 1,
@@ -454,10 +590,10 @@ function addPluginFromList({
   const cleanQuery = (search_query || "").trim();
   if (!cleanQuery) return;
 
+  // Toggle: if already registered, clicking the check button removes it immediately
   const existingIdx = findExistingByQuery(cleanQuery, dev_id);
   if (existingIdx !== -1) {
-    selectSlot(existingIdx);
-    showToast(`이미 등록되어 있습니다 (슬롯 #${existingIdx + 1})`);
+    removePluginAt(existingIdx);
     return;
   }
 
@@ -489,9 +625,15 @@ function renderStockChips() {
     const existingIdx = findExistingByQuery(dev.query);
     const btn = document.createElement("button");
     btn.className = "chip" + (existingIdx !== -1 ? " registered" : "");
-    btn.textContent = existingIdx !== -1 ? `✓ ${dev.label}` : `+ ${dev.label}`;
+    if (existingIdx !== -1) {
+      btn.innerHTML = `<span class="reg-default">✓ ${escapeHtml(dev.label)}</span><span class="reg-hover">× ${escapeHtml(dev.label)}</span>`;
+      btn.title = "클릭해서 원형 메뉴에서 제거";
+    } else {
+      btn.textContent = `+ ${dev.label}`;
+      btn.title = "클릭해서 원형 메뉴에 추가";
+    }
     btn.addEventListener("click", () => {
-      addPluginFromList({
+      togglePluginFromList({
         label: dev.label,
         search_query: dev.query,
         result_index: 1,
@@ -585,9 +727,15 @@ function renderScannedList() {
 
       const btn = document.createElement("button");
       btn.className = "btn-mini-add" + (existingIdx !== -1 ? " registered" : "");
-      btn.textContent = existingIdx !== -1 ? `✓ #${existingIdx + 1}` : "+ 등록";
+      if (existingIdx !== -1) {
+        btn.innerHTML = `<span class="reg-default">✓ #${existingIdx + 1}</span><span class="reg-hover">× 제거</span>`;
+        btn.title = "클릭해서 원형 메뉴에서 제거";
+      } else {
+        btn.textContent = "+ 등록";
+        btn.title = "클릭해서 원형 메뉴에 추가";
+      }
       btn.addEventListener("click", () => {
-        addPluginFromList({
+        togglePluginFromList({
           label: p.name,
           search_query: p.name,
           result_index: 1,
@@ -701,9 +849,15 @@ function renderColorCollections() {
 
     const btn = document.createElement("button");
     btn.className = "btn-mini-add" + (existingIdx !== -1 ? " registered" : "");
-    btn.textContent = existingIdx !== -1 ? `✓ #${existingIdx + 1}` : "+ 등록";
+    if (existingIdx !== -1) {
+      btn.innerHTML = `<span class="reg-default">✓ #${existingIdx + 1}</span><span class="reg-hover">× 제거</span>`;
+      btn.title = "클릭해서 원형 메뉴에서 제거";
+    } else {
+      btn.textContent = "+ 등록";
+      btn.title = "클릭해서 원형 메뉴에 추가";
+    }
     btn.addEventListener("click", () => {
-      addPluginFromList({
+      togglePluginFromList({
         label: it.name,
         search_query: it.search_query,
         result_index: 1,
@@ -897,36 +1051,9 @@ btnTestSlot.addEventListener("click", async () => {
   }
 });
 
-btnRotCcw.addEventListener("click", () => {
-  const n = config.items.length;
-  if (selectedSlot === null || n < 2) return;
-  const prev = (selectedSlot - 1 + n) % n;
-  [config.items[prev], config.items[selectedSlot]] = [config.items[selectedSlot], config.items[prev]];
-  selectedSlot = prev;
-  persistConfig(`슬롯 #${selectedSlot + 1} (${clockDirectionLabel(selectedSlot, n)})로 이동`);
-});
-
-btnRotCw.addEventListener("click", () => {
-  const n = config.items.length;
-  if (selectedSlot === null || n < 2) return;
-  const next = (selectedSlot + 1) % n;
-  [config.items[next], config.items[selectedSlot]] = [config.items[selectedSlot], config.items[next]];
-  selectedSlot = next;
-  persistConfig(`슬롯 #${selectedSlot + 1} (${clockDirectionLabel(selectedSlot, n)})로 이동`);
-});
-
 btnDelSlot.addEventListener("click", () => {
   if (selectedSlot === null || !config.items[selectedSlot]) return;
-  const removed = config.items.splice(selectedSlot, 1)[0];
-  if (config.items.length === 0) {
-    selectedSlot = null;
-    inputLabel.value = "";
-    inputQuery.value = "";
-    inputIndex.value = "1";
-  } else if (selectedSlot >= config.items.length) {
-    selectedSlot = config.items.length - 1;
-  }
-  persistConfig(`'${removed.label}' 삭제됨`);
+  removePluginAt(selectedSlot);
 });
 
 btnScan.addEventListener("click", () => loadScannedPlugins(true));
@@ -986,7 +1113,13 @@ document.querySelectorAll(".tab").forEach((tabBtn) => {
 });
 
 window.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") invoke("hide_settings");
+  if (e.key === "Escape") {
+    if (dragState && dragState.dragging) {
+      finishDrag(false);
+      return;
+    }
+    invoke("hide_settings");
+  }
 });
 
 window.addEventListener("focus", () => {
@@ -1004,7 +1137,6 @@ async function init() {
   loadScannedPlugins(false);
   loadColorCollections(false);
 
-  // Light background check every 5s when settings window is open
   setInterval(() => {
     if (!document.hidden) refreshBridgeStatus(false);
   }, 5000);

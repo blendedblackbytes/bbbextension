@@ -832,3 +832,82 @@ button {
   border-radius: 4px;
   color: #e4e4e7;
 }
+
+
+/* v0.5.1: Radial Drag & Drop + Toggle Remove Hover */
+.p-slice.draggable {
+  cursor: grab;
+  touch-action: none;
+}
+
+body.is-dragging-slot,
+body.is-dragging-slot * {
+  cursor: grabbing !important;
+  user-select: none !important;
+}
+
+.p-slice.dragging-source path {
+  fill: rgba(255, 255, 255, 0.05) !important;
+  stroke: rgba(255, 255, 255, 0.32) !important;
+  stroke-dasharray: 4 4;
+}
+
+.p-slice.dragging-source text,
+.p-slice.dragging-source circle {
+  opacity: 0.35;
+}
+
+.p-slice.drop-target path {
+  fill: rgba(96, 165, 250, 0.24) !important;
+  stroke: #60a5fa !important;
+  stroke-width: 2.5 !important;
+}
+
+.drag-ghost {
+  position: fixed;
+  top: 0;
+  left: 0;
+  transform: translate(-50%, -50%);
+  display: none;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgba(18, 18, 22, 0.96);
+  border: 1.5px solid #ffffff;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.55);
+  pointer-events: none;
+  z-index: 150;
+  white-space: nowrap;
+}
+
+.drag-ghost.visible {
+  display: flex;
+}
+
+.btn-mini-add {
+  min-width: 56px;
+  text-align: center;
+}
+
+.reg-hover {
+  display: none;
+}
+
+.registered:hover .reg-default {
+  display: none;
+}
+
+.registered:hover .reg-hover {
+  display: inline;
+}
+
+.btn-mini-add.registered:hover,
+.chip.registered:hover {
+  background: rgba(239, 68, 68, 0.16);
+  color: #f87171;
+  border-color: rgba(239, 68, 68, 0.55);
+}
