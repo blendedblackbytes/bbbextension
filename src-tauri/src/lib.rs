@@ -1491,6 +1491,13 @@ fn hide_menu(app: AppHandle) {
 }
 
 #[tauri::command]
+fn hide_settings(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("settings") {
+        let _ = win.hide();
+    }
+}
+
+#[tauri::command]
 fn open_settings(app: AppHandle) {
     open_settings_window(&app);
 }
@@ -1550,6 +1557,7 @@ pub fn run() {
             get_config,
             save_config,
             hide_menu,
+            hide_settings,
             open_settings,
             open_config_dir,
             load_plugin,
@@ -1629,13 +1637,21 @@ pub fn run() {
                             st.alt_pressed = false;
                         }
                         EventType::KeyPress(RdevKey::Escape) => {
-                            if st.config.esc_closes_plugin {
-                                if let Some(win) = app_handle.get_webview_window("radial") {
-                                    if win.is_visible().unwrap_or(false) {
-                                        let _ = win.hide();
-                                        return;
-                                    }
+                            if let Some(win) = app_handle.get_webview_window("radial") {
+                                if win.is_visible().unwrap_or(false) {
+                                    let _ = win.hide();
+                                    return;
                                 }
+                            }
+                            if let Some(win) = app_handle.get_webview_window("settings") {
+                                if win.is_visible().unwrap_or(false)
+                                    && win.is_focused().unwrap_or(false)
+                                {
+                                    let _ = win.hide();
+                                    return;
+                                }
+                            }
+                            if st.config.esc_closes_plugin {
                                 drop(st);
                                 let _ = close_ableton_plugin_window_if_focused();
                             }
