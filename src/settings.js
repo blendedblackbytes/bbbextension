@@ -32,21 +32,34 @@ let config = {
   items: [],
 };
 
-let selectedColor = PALETTE[0];
+// null = "Add new item" mode; 0..11 = editing that slot on the radial wheel
+let selectedSlot = null;
+let formColor = PALETTE[0];
 let scannedPlugins = [];
 let collapsedVendors = new Set();
-let allCollapsed = false;
+let allCollapsed = true;
 let collectionsReport = null;
 let selectedColorTag = "all";
 let toastTimer = null;
 
+// DOM refs
 const slotCounter = document.getElementById("slot-counter");
-const menuList = document.getElementById("menu-list");
-const addForm = document.getElementById("add-form");
-const inputQuery = document.getElementById("input-query");
+const previewSvg = document.getElementById("preview-svg");
+const previewHub = document.getElementById("preview-hub");
+const previewHubTitle = document.getElementById("preview-hub-title");
+const previewHubClock = document.getElementById("preview-hub-clock");
+const btnModeAdd = document.getElementById("btn-mode-add");
+const editorBadge = document.getElementById("editor-badge");
+const editorClockHint = document.getElementById("editor-clock-hint");
+const editOnlyControls = document.getElementById("edit-only-controls");
+const btnRotCcw = document.getElementById("btn-rot-ccw");
+const btnRotCw = document.getElementById("btn-rot-cw");
+const btnDelSlot = document.getElementById("btn-del-slot");
+const slotForm = document.getElementById("slot-form");
 const inputLabel = document.getElementById("input-label");
+const inputQuery = document.getElementById("input-query");
 const inputIndex = document.getElementById("input-index");
-const btnAddSubmit = document.getElementById("btn-add-submit");
+const btnFormSubmit = document.getElementById("btn-form-submit");
 const colorPicker = document.getElementById("color-picker");
 const stockChips = document.getElementById("stock-chips");
 const scannedList = document.getElementById("scanned-list");
@@ -75,6 +88,269 @@ function showToast(msg) {
   toastTimer = setTimeout(() => toastEl.classList.remove("show"), 1900);
 }
 
+function escapeHtml(s) {
+  return String(s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function truncateLabel(str, maxLen) {
+  if (!str) return "";
+  return str.length > maxLen ? str.slice(0, maxLen - 1) + "…" : str;
+}
+
+function findExistingByQuery(searchQuery) {
+  const q = (searchQuery || "").trim().toLowerCase();
+  if (!q) return -1;
+  return config.items.findIndex((it) => (it.search_query || "").trim().toLowerCase() === q);
+}
+
+function clockDirectionLabel(idx, count) {
+  if (count <= 1) return "12시 (단독)";
+  const deg = ((idx * 360) / count + 360) % 360;
+  const hour = Math.round(deg / 30) % 12 || 12;
+  return `${hour}시 방향`;
+}
+
+// =========================================================================
+// SVG Geometry for Live Interactive Radial Preview (matches real overlay)
+// =========================================================================
+
+const CX = 180;
+const CY = 180;
+const R_IN = 52;
+const R_OUT = 166;
+
+function polarToCartesian(cx, cy, r, angleDeg) {
+  const rad = ((angleDeg - 90) * Math.PI) / 180;
+  return { x: cx + r * Math.cos(rad), y: cy + r * Math.sin(rad) };
+}
+
+function describeArcSlice(cx, cy, rIn, rOut, startAngle, endAngle) {
+  const p1 = polarToCartesian(cx, cy, rOut, endAngle);
+  const p2 = polarToCartesian(cx, cy, rOut, startAngle);
+  const p3 = polarToCartesian(cx, cy, rIn, startAngle);
+  const p4 = polarToCartesian(cx, cy, rIn, endAngle);
+  const largeArc = endAngle - startAngle <= 180 ? "0" : "1";
+  return [
+    `M ${p1.x} ${p1.y}`,
+    `A ${rOut} ${rOut} 0 ${largeArc} 0 ${p2.x} ${p2.y}`,
+    `L ${p3.x} ${p3.y}`,
+    `A ${rIn} ${rIn} 0 ${largeArc} 1 ${p4.x} ${p4.y}`,
+    "Z",
+  ].join(" ");
+}
+
+function describeFullDonut(cx, cy, rIn, rOut) {
+  return [
+    `M ${cx} ${cy - rOut}`,
+    `A ${rOut} ${rOut} 0 1 0 ${cx} ${cy + rOut}`,
+    `A ${rOut} ${rOut} 0 1 0 ${cx} ${cy - rOut}`,
+    `M ${cx} ${cy - rIn}`,
+    `A ${rIn} ${rIn} 0 1 1 ${cx} ${cy + rIn}`,
+    `A ${rIn} ${rIn} 0 1 1 ${cx} ${cy - rIn}`,
+    "Z",
+  ].join(" ");
+}
+
+function renderRadialPreview() {
+  const items = config.items || [];
+  const count = items.length;
+  slotCounter.textContent = `${count} / ${MAX_ITEMS}`;
+
+  if (selectedSlot !== null && (selectedSlot < 0 || selectedSlot >= count)) {
+    selectedSlot = null;
+  }
+
+  previewSvg.innerHTML = "";
+
+  // Center Hub display
+  if (selectedSlot !== null && items[selectedSlot]) {
+    previewHub.classList.add("active-slot");
+    previewHubTitle.textContent = items[selectedSlot].label;
+    previewHubClock.textContent = `#${selectedSlot + 1} · ${clockDirectionLabel(selectedSlot, count)}`;
+  } else {
+    previewHub.classList.remove("active-slot");
+  }
+
+  // Empty state
+  if (count === 0) {
+    const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
+    g.setAttribute("class", "p-slice empty-slice");
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", describeFullDonut(CX, CY, R_IN, R_OUT));
+    path.setAttribute("fill-rule", "evenodd");
+    g.appendChild(path);
+
+    const t1 = document.createElementNS("http://www.w3.org/2000/svg", "text");
+    t1.setAttribute("x", CX);
+    t1.setAttribute("y", CY - (R_IN + R_OUT) / 2);
+    t1.setAttribute("font-size", "12.5");
+    t1.textContent = "비어 있는 원형 메뉴";
+    g.appendChild(t1);
+
+    const t2 = document.createElementNS("http://www.w3.org/2000/svg", "text");
+    t2.setAttribute("x", CX);
+    t2.setAttribute("y", CY + (R_IN + R_OUT) / 2);
+    t2.setAttribute("font-size", "10.5");
+    t2.setAttribute("fill", "#9898a3");
+    t2.textContent = "오른쪽에서 플러그인을 + 등록해 보세요";
+    g.appendChild(t2);
+
+    g.addEventListener("click", () => enterAddMode(true));
+    previewSvg.appendChild(g);
+    return;
+  }
+
+  // 1 item: full donut
+  if (count === 1) {
+    const item = items[0];
+    const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
+    g.setAttribute("class", "p-slice" + (selectedSlot === 0 ? " selected" : ""));
+
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", describeFullDonut(CX, CY, R_IN, R_OUT));
+    path.setAttribute("fill-rule", "evenodd");
+    g.appendChild(path);
+
+    const dot = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+    dot.setAttribute("class", "p-dot");
+    dot.setAttribute("cx", CX);
+    dot.setAttribute("cy", CY - R_OUT + 18);
+    dot.setAttribute("r", "4.5");
+    dot.setAttribute("fill", item.color || "#e4e4e7");
+    g.appendChild(dot);
+
+    const text = document.createElementNS("http://www.w3.org/2000/svg", "text");
+    text.setAttribute("x", CX);
+    text.setAttribute("y", CY - (R_IN + R_OUT) / 2 + 4);
+    text.setAttribute("font-size", "13");
+    text.textContent = truncateLabel(item.label, 18);
+    g.appendChild(text);
+
+    g.addEventListener("click", () => selectSlot(0));
+    previewSvg.appendChild(g);
+    return;
+  }
+
+  // 2..12 items: dynamic radial slices (slot 0 centered at 12 o'clock)
+  const step = 360 / count;
+  const gap = count >= 10 ? 1.6 : 2.2;
+  const fontSize = count >= 10 ? 9.5 : count >= 7 ? 10.5 : 11.5;
+  const maxChars = count >= 10 ? 8 : count >= 7 ? 10 : 13;
+  const labelR = count >= 9 ? (R_IN + R_OUT) / 2 + 6 : (R_IN + R_OUT) / 2 + 2;
+
+  items.forEach((item, idx) => {
+    const offset = -step / 2;
+    const startAngle = offset + idx * step + gap / 2;
+    const endAngle = offset + (idx + 1) * step - gap / 2;
+    const midAngle = (startAngle + endAngle) / 2;
+
+    const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
+    g.setAttribute("class", "p-slice" + (selectedSlot === idx ? " selected" : ""));
+
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", describeArcSlice(CX, CY, R_IN, R_OUT, startAngle, endAngle));
+    g.appendChild(path);
+
+    // Color dot near outer rim
+    const dotPos = polarToCartesian(CX, CY, R_OUT - 13, midAngle);
+    const dot = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+    dot.setAttribute("class", "p-dot");
+    dot.setAttribute("cx", dotPos.x);
+    dot.setAttribute("cy", dotPos.y);
+    dot.setAttribute("r", "3.6");
+    dot.setAttribute("fill", item.color || "#e4e4e7");
+    g.appendChild(dot);
+
+    // Slot number near inner rim
+    const idxPos = polarToCartesian(CX, CY, R_IN + 14, midAngle);
+    const idxTxt = document.createElementNS("http://www.w3.org/2000/svg", "text");
+    idxTxt.setAttribute("class", "p-idx");
+    idxTxt.setAttribute("x", idxPos.x);
+    idxTxt.setAttribute("y", idxPos.y);
+    idxTxt.textContent = String(idx + 1);
+    g.appendChild(idxTxt);
+
+    // Plugin label
+    const textPos = polarToCartesian(CX, CY, labelR, midAngle);
+    const text = document.createElementNS("http://www.w3.org/2000/svg", "text");
+    text.setAttribute("x", textPos.x);
+    text.setAttribute("y", textPos.y);
+    text.setAttribute("font-size", String(fontSize));
+    text.textContent = truncateLabel(item.label, maxChars);
+    g.appendChild(text);
+
+    g.addEventListener("click", () => selectSlot(idx));
+    previewSvg.appendChild(g);
+  });
+}
+
+function renderColorPicker() {
+  colorPicker.innerHTML = "";
+  PALETTE.forEach((hex) => {
+    const sw = document.createElement("div");
+    sw.className = "color-swatch" + (hex === formColor ? " selected" : "");
+    sw.style.background = hex;
+    sw.addEventListener("click", () => {
+      formColor = hex;
+      renderColorPicker();
+      if (selectedSlot !== null && config.items[selectedSlot]) {
+        config.items[selectedSlot].color = hex;
+        persistConfig();
+      }
+    });
+    colorPicker.appendChild(sw);
+  });
+}
+
+function syncEditorForm() {
+  const count = config.items.length;
+  if (selectedSlot !== null && config.items[selectedSlot]) {
+    const item = config.items[selectedSlot];
+    editorBadge.textContent = `슬롯 #${selectedSlot + 1} 편집`;
+    editorBadge.classList.add("editing");
+    editorClockHint.textContent = clockDirectionLabel(selectedSlot, count);
+    editOnlyControls.style.display = "flex";
+    btnRotCcw.disabled = count < 2;
+    btnRotCw.disabled = count < 2;
+    inputLabel.value = item.label || "";
+    inputQuery.value = item.search_query || "";
+    inputIndex.value = String(item.result_index || 1);
+    formColor = item.color || PALETTE[0];
+    btnFormSubmit.textContent = "변경 저장";
+    btnFormSubmit.disabled = false;
+  } else {
+    editorBadge.textContent = "직접 추가";
+    editorBadge.classList.remove("editing");
+    editorClockHint.textContent =
+      count >= MAX_ITEMS ? `최대 ${MAX_ITEMS}개 도달` : `추가 시 #${count + 1} 슬롯에 배치`;
+    editOnlyControls.style.display = "none";
+    btnFormSubmit.textContent = "+ 메뉴에 추가";
+    btnFormSubmit.disabled = count >= MAX_ITEMS;
+  }
+  renderColorPicker();
+}
+
+function selectSlot(idx) {
+  selectedSlot = idx;
+  renderRadialPreview();
+  syncEditorForm();
+}
+
+function enterAddMode(focusQuery = false) {
+  selectedSlot = null;
+  inputLabel.value = "";
+  inputQuery.value = "";
+  inputIndex.value = "1";
+  formColor = PALETTE[0];
+  renderRadialPreview();
+  syncEditorForm();
+  if (focusQuery) inputQuery.focus();
+}
+
 async function persistConfig(msg) {
   try {
     config = await invoke("save_config", { newConfig: config });
@@ -85,45 +361,47 @@ async function persistConfig(msg) {
   }
 }
 
-function addPluginItem({ label, search_query, result_index = 1, color = selectedColor }) {
+function addPluginFromList({ label, search_query, result_index = 1, color = PALETTE[0] }) {
+  const cleanQuery = (search_query || "").trim();
+  if (!cleanQuery) return;
+
+  // Duplicate check: select existing slot on the wheel instead of adding duplicate
+  const existingIdx = findExistingByQuery(cleanQuery);
+  if (existingIdx !== -1) {
+    selectSlot(existingIdx);
+    showToast(`이미 등록되어 있습니다 (슬롯 #${existingIdx + 1})`);
+    return;
+  }
+
   if (config.items.length >= MAX_ITEMS) {
     showToast(`최대 ${MAX_ITEMS}개까지만 등록할 수 있습니다.`);
     return;
   }
-  const cleanQuery = search_query.trim();
-  if (!cleanQuery) return;
+
   const cleanLabel = (label && label.trim()) ? label.trim() : cleanQuery;
   config.items.push({
     label: cleanLabel,
     search_query: cleanQuery,
     result_index: Number(result_index) || 1,
-    color: color || selectedColor,
+    color: color || PALETTE[0],
   });
-  persistConfig(`'${cleanLabel}' 추가됨`);
+  selectedSlot = config.items.length - 1;
+  persistConfig(`'${cleanLabel}' → 슬롯 #${config.items.length} 추가됨`);
 }
 
-function renderColorPicker() {
-  colorPicker.innerHTML = "";
-  PALETTE.forEach((hex) => {
-    const sw = document.createElement("div");
-    sw.className = "color-swatch" + (hex === selectedColor ? " selected" : "");
-    sw.style.background = hex;
-    sw.addEventListener("click", () => {
-      selectedColor = hex;
-      renderColorPicker();
-    });
-    colorPicker.appendChild(sw);
-  });
-}
+// =========================================================================
+// Right Panel Renderers (Stock Chips, Company Scan, Ableton Color Tags)
+// =========================================================================
 
 function renderStockChips() {
   stockChips.innerHTML = "";
   STOCK_DEVICES.forEach((dev) => {
+    const existingIdx = findExistingByQuery(dev.query);
     const btn = document.createElement("button");
-    btn.className = "chip";
-    btn.textContent = `+ ${dev.label}`;
+    btn.className = "chip" + (existingIdx !== -1 ? " registered" : "");
+    btn.textContent = existingIdx !== -1 ? `✓ ${dev.label}` : `+ ${dev.label}`;
     btn.addEventListener("click", () => {
-      addPluginItem({
+      addPluginFromList({
         label: dev.label,
         search_query: dev.query,
         result_index: 1,
@@ -131,85 +409,6 @@ function renderStockChips() {
       });
     });
     stockChips.appendChild(btn);
-  });
-}
-
-function renderMenuList() {
-  const count = config.items.length;
-  slotCounter.textContent = `${count} / ${MAX_ITEMS}`;
-  btnAddSubmit.disabled = count >= MAX_ITEMS;
-
-  menuList.innerHTML = "";
-  if (count === 0) {
-    menuList.innerHTML =
-      `<div class="empty-msg">아직 등록된 플러그인이 없습니다.<br/>위 입력창, <b>회사별 스캔</b>, 또는 <b>컬러 태그</b> 탭에서 등록해 보세요.</div>`;
-    return;
-  }
-
-  config.items.forEach((item, idx) => {
-    const row = document.createElement("div");
-    row.className = "menu-item";
-
-    const dot = document.createElement("span");
-    dot.className = "item-dot";
-    dot.style.background = item.color || "#e4e4e7";
-
-    const info = document.createElement("div");
-    info.className = "item-info";
-    info.innerHTML = `
-      <div class="item-title">${escapeHtml(item.label)}</div>
-      <div class="item-query">검색어: ${escapeHtml(item.search_query)}</div>
-    `;
-
-    const idxSel = document.createElement("select");
-    idxSel.className = "idx-select";
-    idxSel.title = "Ableton 검색 결과 순번";
-    for (let n = 1; n <= 5; n++) {
-      const opt = document.createElement("option");
-      opt.value = String(n);
-      opt.textContent = `#${n}`;
-      if ((item.result_index || 1) === n) opt.selected = true;
-      idxSel.appendChild(opt);
-    }
-    idxSel.addEventListener("change", () => {
-      config.items[idx].result_index = Number(idxSel.value);
-      persistConfig(`결과 순번 #${idxSel.value}로 변경`);
-    });
-
-    const actions = document.createElement("div");
-    actions.className = "item-actions";
-
-    const btnUp = document.createElement("button");
-    btnUp.className = "icon-btn";
-    btnUp.textContent = "↑";
-    btnUp.disabled = idx === 0;
-    btnUp.addEventListener("click", () => {
-      if (idx === 0) return;
-      [config.items[idx - 1], config.items[idx]] = [config.items[idx], config.items[idx - 1]];
-      persistConfig();
-    });
-
-    const btnDown = document.createElement("button");
-    btnDown.className = "icon-btn";
-    btnDown.textContent = "↓";
-    btnDown.disabled = idx === count - 1;
-    btnDown.addEventListener("click", () => {
-      if (idx === count - 1) return;
-      [config.items[idx + 1], config.items[idx]] = [config.items[idx], config.items[idx + 1]];
-      persistConfig();
-    });
-
-    const btnDel = document.createElement("button");
-    btnDel.className = "icon-btn del";
-    btnDel.textContent = "×";
-    btnDel.addEventListener("click", () => {
-      const removed = config.items.splice(idx, 1)[0];
-      persistConfig(`'${removed.label}' 삭제됨`);
-    });
-
-    actions.append(btnUp, btnDown, btnDel);
-    row.append(dot, info, idxSel, actions);
-    menuList.appendChild(row);
   });
 }
 
@@ -222,12 +421,13 @@ function renderScannedList() {
   );
 
   btnToggleVendors.style.display = scannedPlugins.length ? "inline-block" : "none";
+  btnToggleVendors.textContent = allCollapsed ? "모두 펼치기" : "모두 접기";
   scannedList.innerHTML = "";
 
   if (scannedPlugins.length === 0) {
     scanCount.textContent = "";
     scannedList.innerHTML =
-      `<div class="empty-msg">위 <b>내 PC 스캔</b> 버튼을 누르면 Ableton처럼 회사별로 정리된 VST3/AU/VST2 목록을 불러옵니다.</div>`;
+      `<div class="empty-msg">플러그인을 찾지 못했습니다. 위 <b>새로고침</b> 버튼을 눌러 다시 스캔해 보세요.</div>`;
     return;
   }
   if (filtered.length === 0) {
@@ -236,7 +436,6 @@ function renderScannedList() {
     return;
   }
 
-  // Group by vendor
   const byVendor = new Map();
   filtered.forEach((p) => {
     const v = p.vendor || "기타 (Other)";
@@ -244,7 +443,8 @@ function renderScannedList() {
     byVendor.get(v).push(p);
   });
 
-  scanCount.textContent = `(${byVendor.size}개 회사 · ${filtered.length}개)`;
+  const srcBadge = scannedPlugins[0]?.source === "ableton_db" ? "Ableton DB" : "PC 스캔";
+  scanCount.textContent = `(${srcBadge} · ${byVendor.size}개 회사 · ${filtered.length}개)`;
 
   byVendor.forEach((plugins, vendor) => {
     const group = document.createElement("div");
@@ -267,6 +467,7 @@ function renderScannedList() {
     body.className = "vendor-body";
 
     plugins.forEach((p) => {
+      const existingIdx = findExistingByQuery(p.name);
       const row = document.createElement("div");
       row.className = "scanned-row";
 
@@ -284,6 +485,7 @@ function renderScannedList() {
       const nameEl = document.createElement("span");
       nameEl.className = "scanned-name";
       nameEl.textContent = p.name;
+      nameEl.title = p.name;
       left.appendChild(nameEl);
 
       const fmtEl = document.createElement("span");
@@ -292,14 +494,14 @@ function renderScannedList() {
       left.appendChild(fmtEl);
 
       const btn = document.createElement("button");
-      btn.className = "btn-mini-add";
-      btn.textContent = "+ 등록";
+      btn.className = "btn-mini-add" + (existingIdx !== -1 ? " registered" : "");
+      btn.textContent = existingIdx !== -1 ? `✓ #${existingIdx + 1}` : "+ 등록";
       btn.addEventListener("click", () => {
-        addPluginItem({
+        addPluginFromList({
           label: p.name,
           search_query: p.name,
           result_index: 1,
-          color: p.color_hex || selectedColor,
+          color: p.color_hex || PALETTE[0],
         });
       });
 
@@ -319,16 +521,18 @@ function renderColorCollections() {
   if (!collectionsReport) {
     colorMeta.textContent = "";
     colorItemsList.innerHTML =
-      `<div class="empty-msg"><b>컬러 태그 불러오기</b>를 누르면 Ableton의 7색 Collections에 등록해둔 플러그인·디바이스를 색상 그대로 가져옵니다.</div>`;
+      `<div class="empty-msg">Ableton 컬러 태그를 불러오는 중...</div>`;
     return;
   }
 
   const totalItems = collectionsReport.collections.reduce((acc, g) => acc + g.items.length, 0);
+  const dbInfo = collectionsReport.plugins_db_count
+    ? `플러그인 DB ${collectionsReport.plugins_db_count}개 연동`
+    : "플러그인 DB 없음";
   colorMeta.textContent = collectionsReport.user_library_path
-    ? `User Library: ${collectionsReport.user_library_path} (XMP ${collectionsReport.xmp_files_read}개 읽음 · 총 ${totalItems}개)`
-    : "Ableton User Library를 찾지 못했습니다. [동작 설정] 탭에서 경로를 직접 지정해 주세요.";
+    ? `${dbInfo} · XMP ${collectionsReport.xmp_files_read}개 · 태그 항목 ${totalItems}개`
+    : "Ableton User Library를 찾지 못했습니다. [동작 설정]에서 경로를 지정해 주세요.";
 
-  // "All" chip
   const allChip = document.createElement("button");
   allChip.className = "color-chip" + (selectedColorTag === "all" ? " active" : "");
   allChip.textContent = `전체 (${totalItems})`;
@@ -357,7 +561,8 @@ function renderColorCollections() {
   const items = [];
   visibleGroups.forEach((g) => {
     g.items.forEach((it) => {
-      if (!kw || it.name.toLowerCase().includes(kw) || g.name.toLowerCase().includes(kw)) {
+      const vendorStr = (it.vendor || "").toLowerCase();
+      if (!kw || it.name.toLowerCase().includes(kw) || vendorStr.includes(kw) || g.name.toLowerCase().includes(kw)) {
         items.push({ ...it, collectionName: g.name });
       }
     });
@@ -365,11 +570,12 @@ function renderColorCollections() {
 
   if (items.length === 0) {
     colorItemsList.innerHTML =
-      `<div class="empty-msg">표시할 컬러 태그 항목이 없습니다.<br/>(Ableton에서 플러그인을 1~7번 컬러 태그에 지정했는지, User Library 경로가 맞는지 확인해 주세요.)</div>`;
+      `<div class="empty-msg">표시할 컬러 태그 항목이 없습니다.</div>`;
     return;
   }
 
-  items.slice(0, 200).forEach((it) => {
+  items.slice(0, 250).forEach((it) => {
+    const existingIdx = findExistingByQuery(it.search_query);
     const row = document.createElement("div");
     row.className = "scanned-row";
 
@@ -381,10 +587,21 @@ function renderColorCollections() {
     dot.style.background = it.color_hex;
     left.appendChild(dot);
 
+    const textWrap = document.createElement("div");
+    textWrap.className = "scanned-text";
     const nameEl = document.createElement("span");
     nameEl.className = "scanned-name";
     nameEl.textContent = it.name;
-    left.appendChild(nameEl);
+    nameEl.title = it.name;
+    textWrap.appendChild(nameEl);
+
+    if (it.vendor) {
+      const subEl = document.createElement("span");
+      subEl.className = "scanned-vendor-sub";
+      subEl.textContent = it.vendor;
+      textWrap.appendChild(subEl);
+    }
+    left.appendChild(textWrap);
 
     const fmtEl = document.createElement("span");
     fmtEl.className = "badge-fmt";
@@ -392,10 +609,10 @@ function renderColorCollections() {
     left.appendChild(fmtEl);
 
     const btn = document.createElement("button");
-    btn.className = "btn-mini-add";
-    btn.textContent = "+ 등록";
+    btn.className = "btn-mini-add" + (existingIdx !== -1 ? " registered" : "");
+    btn.textContent = existingIdx !== -1 ? `✓ #${existingIdx + 1}` : "+ 등록";
     btn.addEventListener("click", () => {
-      addPluginItem({
+      addPluginFromList({
         label: it.name,
         search_query: it.search_query,
         result_index: 1,
@@ -417,49 +634,156 @@ function renderPrefs() {
 }
 
 function renderAll() {
-  renderMenuList();
+  renderRadialPreview();
+  syncEditorForm();
+  renderStockChips();
+  renderScannedList();
+  if (collectionsReport) renderColorCollections();
   renderPrefs();
 }
 
-function escapeHtml(s) {
-  return String(s)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
+// =========================================================================
+// Async Loaders & Event Bindings
+// =========================================================================
 
-// Event bindings
-addForm.addEventListener("submit", (e) => {
-  e.preventDefault();
-  addPluginItem({
-    label: inputLabel.value,
-    search_query: inputQuery.value,
-    result_index: Number(inputIndex.value),
-    color: selectedColor,
-  });
-  inputQuery.value = "";
-  inputLabel.value = "";
-  inputIndex.value = "1";
-  inputQuery.focus();
-});
-
-btnScan.addEventListener("click", async () => {
+async function loadScannedPlugins(showFeedback = false) {
   btnScan.disabled = true;
   btnScan.textContent = "스캔 중...";
   try {
     scannedPlugins = await invoke("scan_installed_plugins");
+    // Collapse vendors by default when many companies exist for clean overview
     collapsedVendors.clear();
-    allCollapsed = false;
+    const vendors = new Set(scannedPlugins.map((p) => p.vendor || "기타 (Other)"));
+    allCollapsed = vendors.size > 6;
+    if (allCollapsed) {
+      vendors.forEach((v) => collapsedVendors.add(v));
+    }
     renderScannedList();
-    showToast(`${scannedPlugins.length}개 플러그인 회사별 분류 완료`);
+    if (showFeedback) showToast(`${scannedPlugins.length}개 플러그인 불러옴`);
   } catch (e) {
-    showToast("스캔 실패");
+    if (showFeedback) showToast("스캔 실패");
   } finally {
     btnScan.disabled = false;
-    btnScan.textContent = "내 PC 스캔";
+    btnScan.textContent = "새로고침";
+  }
+}
+
+async function loadColorCollections(showFeedback = false) {
+  btnLoadColors.disabled = true;
+  btnLoadColors.textContent = "불러오는 중...";
+  try {
+    collectionsReport = await invoke("scan_ableton_collections", {
+      customPath: config.ableton_user_library || null,
+    });
+    renderColorCollections();
+    if (showFeedback) {
+      const total = collectionsReport.collections.reduce((a, g) => a + g.items.length, 0);
+      showToast(`컬러 태그 항목 ${total}개 불러옴`);
+    }
+  } catch (e) {
+    if (showFeedback) showToast("컬러 태그 불러오기 실패");
+  } finally {
+    btnLoadColors.disabled = false;
+    btnLoadColors.textContent = "새로고침";
+  }
+}
+
+previewHub.addEventListener("click", () => enterAddMode(true));
+btnModeAdd.addEventListener("click", () => enterAddMode(true));
+
+slotForm.addEventListener("submit", (e) => {
+  e.preventDefault();
+  const cleanQuery = inputQuery.value.trim();
+  if (!cleanQuery) return;
+  const cleanLabel = inputLabel.value.trim() || cleanQuery;
+  const resIdx = Number(inputIndex.value) || 1;
+
+  if (selectedSlot !== null && config.items[selectedSlot]) {
+    // Check duplicate against OTHER slots (same query + same result_index)
+    const dupIdx = config.items.findIndex(
+      (it, i) =>
+        i !== selectedSlot &&
+        (it.search_query || "").trim().toLowerCase() === cleanQuery.toLowerCase() &&
+        (it.result_index || 1) === resIdx
+    );
+    if (dupIdx !== -1) {
+      showToast(`슬롯 #${dupIdx + 1}과 중복됩니다.`);
+      return;
+    }
+    config.items[selectedSlot] = {
+      label: cleanLabel,
+      search_query: cleanQuery,
+      result_index: resIdx,
+      color: formColor,
+    };
+    persistConfig(`슬롯 #${selectedSlot + 1} 수정됨`);
+  } else {
+    if (config.items.length >= MAX_ITEMS) {
+      showToast(`최대 ${MAX_ITEMS}개까지만 등록할 수 있습니다.`);
+      return;
+    }
+    const dupIdx = config.items.findIndex(
+      (it) =>
+        (it.search_query || "").trim().toLowerCase() === cleanQuery.toLowerCase() &&
+        (it.result_index || 1) === resIdx
+    );
+    if (dupIdx !== -1) {
+      selectSlot(dupIdx);
+      showToast(`이미 등록되어 있습니다 (슬롯 #${dupIdx + 1})`);
+      return;
+    }
+    config.items.push({
+      label: cleanLabel,
+      search_query: cleanQuery,
+      result_index: resIdx,
+      color: formColor,
+    });
+    selectedSlot = config.items.length - 1;
+    persistConfig(`'${cleanLabel}' → 슬롯 #${config.items.length} 추가됨`);
   }
 });
+
+inputIndex.addEventListener("change", () => {
+  if (selectedSlot !== null && config.items[selectedSlot]) {
+    config.items[selectedSlot].result_index = Number(inputIndex.value) || 1;
+    persistConfig(`슬롯 #${selectedSlot + 1} 결과 순번 #${inputIndex.value}`);
+  }
+});
+
+btnRotCcw.addEventListener("click", () => {
+  const n = config.items.length;
+  if (selectedSlot === null || n < 2) return;
+  const prev = (selectedSlot - 1 + n) % n;
+  [config.items[prev], config.items[selectedSlot]] = [config.items[selectedSlot], config.items[prev]];
+  selectedSlot = prev;
+  persistConfig(`슬롯 #${selectedSlot + 1} (${clockDirectionLabel(selectedSlot, n)})로 이동`);
+});
+
+btnRotCw.addEventListener("click", () => {
+  const n = config.items.length;
+  if (selectedSlot === null || n < 2) return;
+  const next = (selectedSlot + 1) % n;
+  [config.items[next], config.items[selectedSlot]] = [config.items[selectedSlot], config.items[next]];
+  selectedSlot = next;
+  persistConfig(`슬롯 #${selectedSlot + 1} (${clockDirectionLabel(selectedSlot, n)})로 이동`);
+});
+
+btnDelSlot.addEventListener("click", () => {
+  if (selectedSlot === null || !config.items[selectedSlot]) return;
+  const removed = config.items.splice(selectedSlot, 1)[0];
+  if (config.items.length === 0) {
+    selectedSlot = null;
+    inputLabel.value = "";
+    inputQuery.value = "";
+    inputIndex.value = "1";
+  } else if (selectedSlot >= config.items.length) {
+    selectedSlot = config.items.length - 1;
+  }
+  persistConfig(`'${removed.label}' 삭제됨`);
+});
+
+btnScan.addEventListener("click", () => loadScannedPlugins(true));
+btnLoadColors.addEventListener("click", () => loadColorCollections(true));
 
 btnToggleVendors.addEventListener("click", () => {
   allCollapsed = !allCollapsed;
@@ -468,25 +792,6 @@ btnToggleVendors.addEventListener("click", () => {
     scannedPlugins.forEach((p) => collapsedVendors.add(p.vendor || "기타 (Other)"));
   }
   renderScannedList();
-});
-
-btnLoadColors.addEventListener("click", async () => {
-  btnLoadColors.disabled = true;
-  btnLoadColors.textContent = "불러오는 중...";
-  try {
-    collectionsReport = await invoke("scan_ableton_collections", {
-      customPath: config.ableton_user_library || null,
-    });
-    selectedColorTag = "all";
-    renderColorCollections();
-    const total = collectionsReport.collections.reduce((a, g) => a + g.items.length, 0);
-    showToast(`컬러 태그 항목 ${total}개 불러옴`);
-  } catch (e) {
-    showToast("컬러 태그 불러오기 실패");
-  } finally {
-    btnLoadColors.disabled = false;
-    btnLoadColors.textContent = "컬러 태그 불러오기";
-  }
 });
 
 scanFilter.addEventListener("input", renderScannedList);
@@ -515,6 +820,7 @@ btnSaveUserLib.addEventListener("click", () => {
   const val = prefUserLib.value.trim();
   config.ableton_user_library = val || null;
   persistConfig("User Library 경로 저장됨");
+  loadColorCollections(false);
 });
 
 document.querySelectorAll(".tab").forEach((tabBtn) => {
@@ -523,23 +829,31 @@ document.querySelectorAll(".tab").forEach((tabBtn) => {
     document.querySelectorAll(".tab-body").forEach((b) => b.classList.remove("active"));
     tabBtn.classList.add("active");
     document.getElementById(`tab-${tabBtn.dataset.tab}`).classList.add("active");
+    if (tabBtn.dataset.tab === "colors" && !collectionsReport) {
+      loadColorCollections(false);
+    }
   });
 });
 
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") invoke("hide_settings");
+});
+
 async function init() {
-  renderColorPicker();
-  renderStockChips();
   config = await invoke("get_config");
+  if (config.items.length > 0) {
+    selectedSlot = 0;
+  }
   renderAll();
+
+  // Auto-load Ableton plugin DB & color tags right away
+  loadScannedPlugins(false);
+  loadColorCollections(false);
 
   await listen("config-updated", (event) => {
     config = event.payload;
     renderAll();
   });
 }
-
-window.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") invoke("hide_settings");
-});
 
 init();

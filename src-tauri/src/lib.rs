@@ -1,4 +1,5 @@
 use rdev::{listen, Button, Event, EventType, Key as RdevKey};
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -17,13 +18,13 @@ use tauri::{
 pub const MAX_ITEMS: usize = 12;
 
 const ABLETON_COLOR_HEX: [&str; 7] = [
-    "#f87171", // 0 Red
-    "#fb923c", // 1 Orange
-    "#facc15", // 2 Yellow
-    "#4ade80", // 3 Green
-    "#60a5fa", // 4 Blue
-    "#c084fc", // 5 Purple
-    "#94a3b8", // 6 Grey
+    "#f87171", // 0 Red (XMP 1)
+    "#fb923c", // 1 Orange (XMP 2)
+    "#facc15", // 2 Yellow (XMP 3)
+    "#4ade80", // 3 Green (XMP 4)
+    "#60a5fa", // 4 Blue (XMP 5)
+    "#c084fc", // 5 Purple (XMP 6)
+    "#94a3b8", // 6 Grey (XMP 7)
 ];
 
 const ABLETON_COLOR_DEFAULT_NAMES: [&str; 7] = [
@@ -65,6 +66,15 @@ impl Default for AppConfig {
     }
 }
 
+#[derive(Debug, Clone)]
+struct DbPluginRecord {
+    dev_identifier: String,
+    name: String,
+    vendor: String,
+    format: String,
+    enabled: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ScannedPlugin {
     pub name: String,
@@ -73,12 +83,14 @@ pub struct ScannedPlugin {
     pub color_index: Option<u8>,
     pub color_hex: Option<String>,
     pub collection_name: Option<String>,
+    pub source: String, // "ableton_db" | "filesystem"
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AbletonTaggedItem {
     pub name: String,
     pub search_query: String,
+    pub vendor: Option<String>,
     pub kind: String,
     pub color_index: u8,
     pub color_hex: String,
@@ -95,6 +107,8 @@ pub struct AbletonCollectionGroup {
 #[derive(Debug, Clone, Serialize)]
 pub struct AbletonCollectionsReport {
     pub user_library_path: Option<String>,
+    pub plugins_db_path: Option<String>,
+    pub plugins_db_count: usize,
     pub xmp_files_read: usize,
     pub collections: Vec<AbletonCollectionGroup>,
 }
@@ -307,19 +321,19 @@ fn trigger_ableton_browser_load(query: &str, delay_ms: u64, result_index: u32) {
     focus_ableton_main_window();
     thread::sleep(Duration::from_millis(95));
 
-    // Ctrl + F (real Virtual Key codes, immune to IME and never touches clipboard)
+    // Ctrl + F
     win_send_inputs(&[
         win_vk_input(VK_CONTROL, false),
-        win_vk_input(0x46, false), // 'F'
+        win_vk_input(0x46, false),
         win_vk_input(0x46, true),
         win_vk_input(VK_CONTROL, true),
     ]);
     thread::sleep(Duration::from_millis(120));
 
-    // Ctrl + A then Backspace to clear any prior query cleanly
+    // Ctrl + A then Backspace
     win_send_inputs(&[
         win_vk_input(VK_CONTROL, false),
-        win_vk_input(0x41, false), // 'A'
+        win_vk_input(0x41, false),
         win_vk_input(0x41, true),
         win_vk_input(VK_CONTROL, true),
     ]);
@@ -328,7 +342,7 @@ fn trigger_ableton_browser_load(query: &str, delay_ms: u64, result_index: u32) {
     win_send_inputs(&[win_vk_input(VK_BACK, false), win_vk_input(VK_BACK, true)]);
     thread::sleep(Duration::from_millis(40));
 
-    // Direct KEYEVENTF_UNICODE typing: never touches clipboard & ignores Korean IME state!
+    // Direct KEYEVENTF_UNICODE typing (zero clipboard, IME-safe)
     for unit in query.encode_utf16() {
         win_send_inputs(&[
             win_unicode_input(unit, false),
@@ -337,10 +351,8 @@ fn trigger_ableton_browser_load(query: &str, delay_ms: u64, result_index: u32) {
         thread::sleep(Duration::from_millis(4));
     }
 
-    // Wait for Ableton browser filter results
     thread::sleep(Duration::from_millis(delay_ms));
 
-    // Select N-th search result
     for _ in 0..result_index {
         win_send_inputs(&[win_vk_input(VK_DOWN, false), win_vk_input(VK_DOWN, true)]);
         thread::sleep(Duration::from_millis(60));
@@ -416,13 +428,11 @@ fn trigger_ableton_browser_load(query: &str, delay_ms: u64, result_index: u32) {
     thread::sleep(Duration::from_millis(95));
 
     if let Ok(mut enigo) = Enigo::new(&Settings::default()) {
-        // Cmd + F
         let _ = enigo.key(Key::Meta, Direction::Press);
         let _ = enigo.key(Key::Unicode('f'), Direction::Click);
         let _ = enigo.key(Key::Meta, Direction::Release);
         thread::sleep(Duration::from_millis(120));
 
-        // Cmd + A, Backspace
         let _ = enigo.key(Key::Meta, Direction::Press);
         let _ = enigo.key(Key::Unicode('a'), Direction::Click);
         let _ = enigo.key(Key::Meta, Direction::Release);
@@ -430,7 +440,6 @@ fn trigger_ableton_browser_load(query: &str, delay_ms: u64, result_index: u32) {
         let _ = enigo.key(Key::Backspace, Direction::Click);
         thread::sleep(Duration::from_millis(40));
 
-        // Direct CGEvent Unicode string input (zero clipboard, IME-safe)
         let _ = enigo.text(query);
         thread::sleep(Duration::from_millis(delay_ms));
 
@@ -456,7 +465,157 @@ fn close_ableton_plugin_window_if_focused() -> bool {
 fn trigger_ableton_browser_load(_query: &str, _delay_ms: u64, _result_index: u32) {}
 
 // =========================================================================
-// Vendor / Company Detection (moduleinfo.json + PE .rsrc + Plist + Smart Map)
+// Ableton Live-plugins-*.db Reader (Exact Browser Names, Vendors & IDs)
+// =========================================================================
+
+fn format_from_dev_identifier(dev_id: &str) -> String {
+    let l = dev_id.to_lowercase();
+    if l.starts_with("device:vst3:instr:") {
+        "VST3 Inst".to_string()
+    } else if l.starts_with("device:vst3:") {
+        "VST3".to_string()
+    } else if l.starts_with("device:au:") || l.starts_with("device:auv") {
+        if l.contains(":instr:") {
+            "AU Inst".to_string()
+        } else {
+            "AU".to_string()
+        }
+    } else if l.starts_with("device:vst:") {
+        if l.contains(":instr:") {
+            "VST2 Inst".to_string()
+        } else {
+            "VST2".to_string()
+        }
+    } else {
+        "Plugin".to_string()
+    }
+}
+
+fn find_ableton_plugins_db() -> Option<PathBuf> {
+    let mut db_dirs: Vec<PathBuf> = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Some(local) = dirs::data_local_dir() {
+            db_dirs.push(local.join("Ableton").join("Live Database"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = dirs::home_dir() {
+            db_dirs.push(
+                home.join("Library")
+                    .join("Application Support")
+                    .join("Ableton")
+                    .join("Live Database"),
+            );
+        }
+    }
+
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for dir in db_dirs {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    let fname = entry.file_name().to_string_lossy().to_lowercase();
+                    if fname.starts_with("live-plugins") && fname.ends_with(".db") {
+                        let mtime = entry
+                            .metadata()
+                            .and_then(|m| m.modified())
+                            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                        candidates.push((mtime, p));
+                    }
+                }
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.into_iter().next().map(|(_, p)| p)
+}
+
+fn read_rows_from_sqlite_conn(conn: &Connection) -> Vec<DbPluginRecord> {
+    let mut out = Vec::new();
+    let sql = "SELECT dev_identifier, name, vendor, enabled FROM plugins \
+               WHERE dev_identifier IS NOT NULL AND dev_identifier != '' \
+               AND name IS NOT NULL AND name != ''";
+    if let Ok(mut stmt) = conn.prepare(sql) {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            let dev_id: String = row.get(0)?;
+            let name: String = row.get(1)?;
+            let vendor: Option<String> = row.get(2).ok().flatten();
+            let enabled: i64 = row.get(3).unwrap_or(1);
+            Ok((dev_id, name, vendor, enabled))
+        }) {
+            for r in rows.flatten() {
+                let (dev_id, name, vendor_opt, enabled) = r;
+                let clean_name = name.trim().to_string();
+                if clean_name.is_empty() {
+                    continue;
+                }
+                let raw_vendor = vendor_opt.unwrap_or_default().trim().to_string();
+                let vendor = if raw_vendor.is_empty() {
+                    guess_vendor_from_name(&clean_name)
+                        .unwrap_or_else(|| "기타 (Other)".to_string())
+                } else {
+                    normalize_vendor_name(&raw_vendor)
+                };
+                out.push(DbPluginRecord {
+                    format: format_from_dev_identifier(&dev_id),
+                    dev_identifier: dev_id.trim().to_string(),
+                    name: clean_name,
+                    vendor,
+                    enabled: enabled != 0,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn load_ableton_plugins_db() -> (Option<PathBuf>, Vec<DbPluginRecord>) {
+    let db_path = match find_ableton_plugins_db() {
+        Some(p) => p,
+        None => return (None, Vec::new()),
+    };
+
+    // 1. Try direct read-only connection first
+    if let Ok(conn) = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
+        let _ = conn.busy_timeout(Duration::from_millis(350));
+        let rows = read_rows_from_sqlite_conn(&conn);
+        if !rows.is_empty() {
+            return (Some(db_path), rows);
+        }
+    }
+
+    // 2. Fallback: copy DB (+ WAL/SHM if present) to temp dir so we never block Ableton Live
+    let tmp_base = std::env::temp_dir().join("bbb_live_plugins_snapshot.db");
+    if fs::copy(&db_path, &tmp_base).is_ok() {
+        for suffix in ["-wal", "-shm"] {
+            let src_side = PathBuf::from(format!("{}{}", db_path.to_string_lossy(), suffix));
+            let dst_side = PathBuf::from(format!("{}{}", tmp_base.to_string_lossy(), suffix));
+            if src_side.exists() {
+                let _ = fs::copy(&src_side, &dst_side);
+            } else {
+                let _ = fs::remove_file(&dst_side);
+            }
+        }
+        if let Ok(conn) = Connection::open_with_flags(
+            &tmp_base,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            let rows = read_rows_from_sqlite_conn(&conn);
+            return (Some(db_path), rows);
+        }
+    }
+
+    (Some(db_path), Vec::new())
+}
+
+// =========================================================================
+// Vendor Normalization & Filesystem Fallback Helpers
 // =========================================================================
 
 fn normalize_vendor_name(raw: &str) -> String {
@@ -483,7 +642,9 @@ fn normalize_vendor_name(raw: &str) -> String {
         " Pty Ltd",
     ] {
         if s.len() > suffix.len() && s.ends_with(suffix) {
-            s = s[..s.len() - suffix.len()].trim_end_matches([',', ' ']).to_string();
+            s = s[..s.len() - suffix.len()]
+                .trim_end_matches([',', ' '])
+                .to_string();
         }
     }
     let lower = s.to_lowercase();
@@ -534,12 +695,14 @@ fn normalize_vendor_name(raw: &str) -> String {
 
 fn read_vendor_from_moduleinfo(bundle_path: &Path) -> Option<String> {
     let candidates = [
-        bundle_path.join("Contents").join("Resources").join("moduleinfo.json"),
+        bundle_path
+            .join("Contents")
+            .join("Resources")
+            .join("moduleinfo.json"),
         bundle_path.join("Contents").join("moduleinfo.json"),
     ];
     for p in &candidates {
         if let Ok(text) = fs::read_to_string(p) {
-            // Simple robust extraction of "Vendor": "..." inside "Factory Info"
             if let Some(fi_pos) = text.find("\"Factory Info\"") {
                 let slice = &text[fi_pos..];
                 if let Some(v_pos) = slice.find("\"Vendor\"") {
@@ -562,6 +725,7 @@ fn read_vendor_from_moduleinfo(bundle_path: &Path) -> Option<String> {
     None
 }
 
+#[cfg(windows)]
 fn read_vendor_from_pe_rsrc(bin_path: &Path) -> Option<String> {
     let mut f = File::open(bin_path).ok()?;
     let mut header = [0u8; 4096];
@@ -600,7 +764,7 @@ fn read_vendor_from_pe_rsrc(bin_path: &Path) -> Option<String> {
                 header[off + 23],
             ]) as u64;
             rsrc_offset = Some(raw_ptr);
-            rsrc_size = raw_size.min(1024 * 1024); // Cap at 1MB
+            rsrc_size = raw_size.min(1024 * 1024);
             break;
         }
     }
@@ -614,15 +778,15 @@ fn read_vendor_from_pe_rsrc(bin_path: &Path) -> Option<String> {
     let read_n = f.read(&mut buf).ok()?;
     buf.truncate(read_n);
 
-    // Search for UTF-16LE "CompanyName\0"
     let needle: Vec<u8> = "CompanyName\0"
         .encode_utf16()
         .flat_map(|u| u.to_le_bytes())
         .collect();
 
-    let pos = buf.windows(needle.len()).position(|w| w == needle.as_slice())?;
+    let pos = buf
+        .windows(needle.len())
+        .position(|w| w == needle.as_slice())?;
     let mut cur = pos + needle.len();
-    // Skip zero-padding (VS_VERSIONINFO aligns value to 4-byte boundary)
     let max_skip = (cur + 8).min(buf.len());
     while cur + 1 < max_skip && buf[cur] == 0 && buf[cur + 1] == 0 {
         cur += 2;
@@ -644,10 +808,10 @@ fn read_vendor_from_pe_rsrc(bin_path: &Path) -> Option<String> {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn read_vendor_from_plist(bundle_path: &Path) -> Option<String> {
     let plist_path = bundle_path.join("Contents").join("Info.plist");
     let text = fs::read_to_string(plist_path).ok()?;
-    // 1. AudioComponents <key>name</key><string>Vendor: Plugin</string>
     if let Some(pos) = text.find("<key>name</key>") {
         let rest = &text[pos + 15..];
         if let Some(s1) = rest.find("<string>") {
@@ -659,25 +823,6 @@ fn read_vendor_from_plist(bundle_path: &Path) -> Option<String> {
                     if !v.is_empty() {
                         return Some(normalize_vendor_name(v));
                     }
-                }
-            }
-        }
-    }
-    // 2. CFBundleIdentifier com.<vendor>.<plugin>
-    if let Some(pos) = text.find("<key>CFBundleIdentifier</key>") {
-        let rest = &text[pos + 29..];
-        if let Some(s1) = rest.find("<string>") {
-            let after = &rest[s1 + 8..];
-            if let Some(s2) = after.find("</string>") {
-                let parts: Vec<&str> = after[..s2].split('.').collect();
-                if parts.len() >= 2 && !parts[1].is_empty() {
-                    let v = parts[1];
-                    let mut chars = v.chars();
-                    let cap = match chars.next() {
-                        None => String::new(),
-                        Some(f) => f.to_uppercase().collect::<String>() + chars.as_str(),
-                    };
-                    return Some(normalize_vendor_name(&cap));
                 }
             }
         }
@@ -714,10 +859,8 @@ fn guess_vendor_from_name(plugin_name: &str) -> Option<String> {
         (&["span", "voxengo", "correlometer"], "Voxengo"),
         (&["omnisphere", "keyscape", "trilian", "stylus"], "Spectrasonics"),
         (&["vital"], "Vital Audio"),
-        (&["diva", "tyrell"], "u-he"),
         (&["portal", "thermal", "movement"], "Output"),
-        (&["devious", "infiltrator"], "Devious Machines"),
-        (&["serumfx"], "Xfer Records"),
+        (&["oxford", "sonnox"], "Sonnox"),
     ];
     for (keywords, vendor) in rules {
         if keywords.iter().any(|k| l.contains(k)) {
@@ -727,21 +870,18 @@ fn guess_vendor_from_name(plugin_name: &str) -> Option<String> {
     None
 }
 
-fn detect_plugin_vendor(path: &Path, root_dir: &Path, clean_name: &str) -> String {
-    // 1. VST3 moduleinfo.json
+fn detect_plugin_vendor_fs(path: &Path, root_dir: &Path, clean_name: &str) -> String {
     if path.is_dir() {
         if let Some(v) = read_vendor_from_moduleinfo(path) {
             return v;
         }
     }
-    // 2. macOS Info.plist
     #[cfg(target_os = "macos")]
     if path.is_dir() {
         if let Some(v) = read_vendor_from_plist(path) {
             return v;
         }
     }
-    // 3. Windows PE VersionInfo CompanyName
     #[cfg(windows)]
     {
         if path.is_file() {
@@ -762,11 +902,9 @@ fn detect_plugin_vendor(path: &Path, root_dir: &Path, clean_name: &str) -> Strin
             }
         }
     }
-    // 4. Smart known-vendor dictionary
     if let Some(v) = guess_vendor_from_name(clean_name) {
         return v;
     }
-    // 5. Parent subfolder name under plugin root (e.g., VST3/FabFilter/Pro-Q.vst3)
     if let Ok(rel) = path.strip_prefix(root_dir) {
         let comps: Vec<String> = rel
             .components()
@@ -789,7 +927,7 @@ fn detect_plugin_vendor(path: &Path, root_dir: &Path, clean_name: &str) -> Strin
 }
 
 // =========================================================================
-// Ableton Live Collections (7-Color Tags) Reader (.xmp + Library.cfg)
+// Ableton Live Collections (7-Color Tags) Reader (Plugin XMP + Folder XMP)
 // =========================================================================
 
 fn find_ableton_user_library(custom_path: Option<&str>) -> Option<PathBuf> {
@@ -834,79 +972,6 @@ fn find_ableton_user_library(custom_path: Option<&str>) -> Option<PathBuf> {
     None
 }
 
-fn read_ableton_collection_names() -> [String; 7] {
-    let mut names: [String; 7] = std::array::from_fn(|i| ABLETON_COLOR_DEFAULT_NAMES[i].to_string());
-
-    // Look for latest Ableton Live Library.cfg to read custom collection labels if UTF-8/ASCII
-    let pref_root: Option<PathBuf> = {
-        #[cfg(windows)]
-        {
-            dirs::config_dir().map(|d| d.join("Ableton"))
-        }
-        #[cfg(target_os = "macos")]
-        {
-            dirs::home_dir().map(|d| d.join("Library").join("Preferences").join("Ableton"))
-        }
-        #[cfg(not(any(windows, target_os = "macos")))]
-        {
-            None
-        }
-    };
-
-    if let Some(root) = pref_root {
-        if let Ok(entries) = fs::read_dir(&root) {
-            let mut live_dirs: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.is_dir()
-                        && p.file_name()
-                            .map(|n| n.to_string_lossy().starts_with("Live "))
-                            .unwrap_or(false)
-                })
-                .collect();
-            live_dirs.sort();
-            if let Some(latest) = live_dirs.last() {
-                let cfg_path = latest.join("Preferences").join("Library.cfg");
-                let alt_cfg_path = latest.join("Library.cfg");
-                let target = if cfg_path.exists() {
-                    cfg_path
-                } else {
-                    alt_cfg_path
-                };
-                if let Ok(bytes) = fs::read(&target) {
-                    // Best-effort extraction if XML/text representation exists
-                    if let Ok(text) = String::from_utf8(bytes) {
-                        let mut found_idx = 0usize;
-                        let mut search_from = 0usize;
-                        while found_idx < 7 {
-                            if let Some(pos) = text[search_from..].find("CollectionLabel") {
-                                let abs = search_from + pos;
-                                if let Some(vpos) = text[abs..].find("Value=\"") {
-                                    let val_start = abs + vpos + 7;
-                                    if let Some(vend) = text[val_start..].find('"') {
-                                        let label = text[val_start..val_start + vend].trim();
-                                        if !label.is_empty() {
-                                            names[found_idx] = label.to_string();
-                                        }
-                                        found_idx += 1;
-                                        search_from = val_start + vend;
-                                        continue;
-                                    }
-                                }
-                                search_from = abs + 15;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    names
-}
-
 fn xml_unescape(input: &str) -> String {
     let mut s = input
         .replace("&amp;", "&")
@@ -914,7 +979,6 @@ fn xml_unescape(input: &str) -> String {
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'");
-    // Simple URL %XX decoding (UTF-8 aware)
     if s.contains('%') {
         let bytes = s.as_bytes();
         let mut out = Vec::with_capacity(bytes.len());
@@ -948,7 +1012,6 @@ fn extract_tag_value(block: &str, tag_name: &str) -> Option<String> {
             return Some(xml_unescape(block[start..start + e].trim()));
         }
     }
-    // Attribute form: ablFR:filePath="..."
     let attr = format!("{}=\"", tag_name);
     if let Some(s) = block.find(&attr) {
         let start = s + attr.len();
@@ -1047,7 +1110,6 @@ fn push_ableton_color_id(raw_id: u8, colors: &mut Vec<u8>) {
 
 fn extract_colors_from_block(block: &str) -> Vec<u8> {
     let mut colors = Vec::new();
-    // Pattern 1: <ablFR:colors> <rdf:Bag> <rdf:li>1</rdf:li> ... </rdf:Bag> </ablFR:colors>
     if let Some(s) = block.find("<ablFR:colors>") {
         let rest = &block[s + "<ablFR:colors>".len()..];
         if let Some(e) = rest.find("</ablFR:colors>") {
@@ -1066,7 +1128,6 @@ fn extract_colors_from_block(block: &str) -> Vec<u8> {
             }
         }
     }
-    // Pattern 2: <ablFR:color>N</ablFR:color> or ablFR:color="N"
     if let Some(v) = extract_tag_value(block, "ablFR:color") {
         if let Ok(raw_id) = v.parse::<u8>() {
             push_ableton_color_id(raw_id, &mut colors);
@@ -1075,44 +1136,12 @@ fn extract_colors_from_block(block: &str) -> Vec<u8> {
     colors
 }
 
-fn classify_and_clean_ableton_item(raw_path: &str) -> (String, String) {
-    let trimmed = raw_path.trim();
-    let lower_full = trimmed.to_lowercase();
-
-    // Handle Ableton URI entries (e.g. query:Plugins#VST3:Vendor:Name or device:audiofx:Eq8)
-    if lower_full.starts_with("query:")
-        || lower_full.starts_with("device:")
-        || lower_full.starts_with("ableton:")
-        || lower_full.starts_with("vst3:")
-        || lower_full.starts_with("au:")
-    {
-        let after_hash = trimmed.split('#').last().unwrap_or(trimmed);
-        let kind = if lower_full.contains("vst3") {
-            "VST3"
-        } else if lower_full.contains("#au:") || lower_full.starts_with("au:") {
-            "AU"
-        } else if lower_full.contains("#vst:") || lower_full.contains("vst2") {
-            "VST2"
-        } else if lower_full.contains("device") {
-            "Device"
-        } else {
-            "Plugin"
-        };
-        let last_seg = after_hash
-            .rsplit(':')
-            .next()
-            .unwrap_or(after_hash)
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(after_hash)
-            .trim();
-        return (last_seg.to_string(), kind.to_string());
-    }
-
-    let file_part = trimmed
+fn classify_and_clean_ableton_file(raw_path: &str) -> (String, String) {
+    let file_part = raw_path
+        .trim()
         .rsplit(['/', '\\'])
         .next()
-        .unwrap_or(trimmed)
+        .unwrap_or(raw_path)
         .trim();
     let lower = file_part.to_lowercase();
     for (ext, kind) in [
@@ -1135,7 +1164,12 @@ fn classify_and_clean_ableton_item(raw_path: &str) -> (String, String) {
     (file_part.to_string(), "Item".to_string())
 }
 
-fn collect_xmp_files_in_dir(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, seen_paths: &mut HashSet<PathBuf>) {
+fn collect_xmp_files_in_dir(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+    seen_paths: &mut HashSet<PathBuf>,
+) {
     if depth == 0 || !dir.exists() {
         return;
     }
@@ -1144,7 +1178,9 @@ fn collect_xmp_files_in_dir(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, se
             let p = entry.path();
             if p.is_file() {
                 if let Some(ext) = p.extension() {
-                    if ext.to_string_lossy().eq_ignore_ascii_case("xmp") && seen_paths.insert(p.clone()) {
+                    if ext.to_string_lossy().eq_ignore_ascii_case("xmp")
+                        && seen_paths.insert(p.clone())
+                    {
                         out.push(p);
                     }
                 }
@@ -1155,7 +1191,12 @@ fn collect_xmp_files_in_dir(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, se
     }
 }
 
-fn find_ableton_folder_info_xmps(root: &Path, depth: usize, out: &mut Vec<PathBuf>, seen_paths: &mut HashSet<PathBuf>) {
+fn find_ableton_folder_info_xmps(
+    root: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+    seen_paths: &mut HashSet<PathBuf>,
+) {
     if depth == 0 || !root.exists() {
         return;
     }
@@ -1174,12 +1215,31 @@ fn find_ableton_folder_info_xmps(root: &Path, depth: usize, out: &mut Vec<PathBu
     }
 }
 
-fn build_ableton_collections_report(custom_user_library: Option<&str>) -> AbletonCollectionsReport {
-    let col_names = read_ableton_collection_names();
+fn build_ableton_collections_data(
+    custom_user_library: Option<&str>,
+) -> (
+    AbletonCollectionsReport,
+    Vec<DbPluginRecord>,
+    HashMap<String, Vec<u8>>, // dev_identifier(lower) -> colors
+    HashMap<String, Vec<u8>>, // clean_name(lower) -> colors
+) {
+    let (db_path_opt, db_plugins) = load_ableton_plugins_db();
+
+    let mut db_by_dev_id: HashMap<String, &DbPluginRecord> = HashMap::new();
+    for rec in &db_plugins {
+        let key = rec.dev_identifier.to_lowercase();
+        match db_by_dev_id.get(&key) {
+            Some(existing) if existing.enabled && !rec.enabled => {}
+            _ => {
+                db_by_dev_id.insert(key, rec);
+            }
+        }
+    }
+
     let mut groups: Vec<AbletonCollectionGroup> = (0..7)
         .map(|i| AbletonCollectionGroup {
             color_index: i as u8,
-            name: col_names[i].clone(),
+            name: ABLETON_COLOR_DEFAULT_NAMES[i].to_string(),
             hex: ABLETON_COLOR_HEX[i].to_string(),
             items: Vec::new(),
         })
@@ -1190,117 +1250,151 @@ fn build_ableton_collections_report(custom_user_library: Option<&str>) -> Ableto
     let mut seen_xmp_paths = HashSet::new();
 
     if let Some(ref lib_path) = user_lib {
-        // Scan User Library\Ableton Folder Info and any nested Ableton Folder Info (e.g. Presets)
         find_ableton_folder_info_xmps(lib_path, 4, &mut xmp_files, &mut seen_xmp_paths);
     }
 
-    // Also check Ableton Folder Info inside standard plugin directories (if Ableton wrote sidecars there)
-    #[cfg(windows)]
-    {
-        for p in [
-            PathBuf::from(r"C:\Program Files\Common Files\VST3\Ableton Folder Info"),
-            PathBuf::from(r"C:\Program Files\VSTPlugins\Ableton Folder Info"),
-            PathBuf::from(r"C:\Program Files\Steinberg\VSTPlugins\Ableton Folder Info"),
-        ] {
-            if p.exists() {
-                collect_xmp_files_in_dir(&p, 3, &mut xmp_files, &mut seen_xmp_paths);
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let mut extra = vec![
-            PathBuf::from("/Library/Audio/Plug-Ins/VST3/Ableton Folder Info"),
-            PathBuf::from("/Library/Audio/Plug-Ins/Components/Ableton Folder Info"),
-        ];
-        if let Some(home) = dirs::home_dir() {
-            extra.push(home.join("Library/Audio/Plug-Ins/VST3/Ableton Folder Info"));
-            extra.push(home.join("Library/Audio/Plug-Ins/Components/Ableton Folder Info"));
-        }
-        for p in extra {
-            if p.exists() {
-                collect_xmp_files_in_dir(&p, 3, &mut xmp_files, &mut seen_xmp_paths);
-            }
-        }
-    }
-
     let mut seen_per_color: [HashSet<String>; 7] = Default::default();
+    let mut dev_id_colors: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut name_colors: HashMap<String, Vec<u8>> = HashMap::new();
     let mut xmp_read = 0usize;
 
     for xmp in &xmp_files {
         if let Ok(content) = fs::read_to_string(xmp) {
             xmp_read += 1;
-            let blocks = extract_top_level_rdf_li_blocks(&content);
-            for block in blocks {
-                let raw_path = match extract_tag_value(block, "ablFR:filePath") {
-                    Some(v) if !v.is_empty() => v,
-                    _ => continue,
-                };
-                // Skip pure audio sample & project extensions so plugin/preset/device list stays clean
-                let low = raw_path.to_lowercase();
-                if low.ends_with(".wav")
-                    || low.ends_with(".aif")
-                    || low.ends_with(".aiff")
-                    || low.ends_with(".mp3")
-                    || low.ends_with(".flac")
-                    || low.ends_with(".ogg")
-                    || low.ends_with(".als")
-                    || low.ends_with(".alc")
-                    || low.ends_with(".mid")
-                    || low.ends_with(".asd")
-                {
-                    continue;
-                }
+            let resource = extract_tag_value(&content, "ablFR:resource").unwrap_or_default();
 
-                let colors = extract_colors_from_block(block);
-                if colors.is_empty() {
-                    continue;
-                }
+            // Case A: Single-plugin XMP (<ablFR:resource>plugin</ablFR:resource> + <ablFR:deviceId>)
+            if resource.eq_ignore_ascii_case("plugin") || content.contains("<ablFR:deviceId>") {
+                if let Some(dev_id) = extract_tag_value(&content, "ablFR:deviceId") {
+                    let colors = extract_colors_from_block(&content);
+                    if !colors.is_empty() {
+                        let dev_key = dev_id.to_lowercase();
+                        let entry = dev_id_colors.entry(dev_key.clone()).or_default();
+                        for &c in &colors {
+                            if !entry.contains(&c) {
+                                entry.push(c);
+                            }
+                        }
 
-                let (clean_name, kind) = classify_and_clean_ableton_item(&raw_path);
-                if clean_name.is_empty() {
-                    continue;
+                        if let Some(rec) = db_by_dev_id.get(&dev_key) {
+                            let n_entry = name_colors.entry(rec.name.to_lowercase()).or_default();
+                            for &c in &colors {
+                                if !n_entry.contains(&c) {
+                                    n_entry.push(c);
+                                }
+                            }
+                            for &color_idx in &colors {
+                                let dedup_key = format!("plugin:{}", rec.name.to_lowercase());
+                                if seen_per_color[color_idx as usize].insert(dedup_key) {
+                                    groups[color_idx as usize].items.push(AbletonTaggedItem {
+                                        name: rec.name.clone(),
+                                        search_query: rec.name.clone(),
+                                        vendor: Some(rec.vendor.clone()),
+                                        kind: rec.format.clone(),
+                                        color_index: color_idx,
+                                        color_hex: ABLETON_COLOR_HEX[color_idx as usize]
+                                            .to_string(),
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
+                continue;
+            }
 
-                for color_idx in colors {
-                    let key = clean_name.to_lowercase();
-                    if seen_per_color[color_idx as usize].insert(key) {
-                        groups[color_idx as usize].items.push(AbletonTaggedItem {
-                            name: clean_name.clone(),
-                            search_query: clean_name.clone(),
-                            kind: kind.clone(),
-                            color_index: color_idx,
-                            color_hex: ABLETON_COLOR_HEX[color_idx as usize].to_string(),
-                        });
+            // Case B: Folder XMP (<ablFR:items> containing <ablFR:filePath> + <ablFR:colors>)
+            if content.contains("<ablFR:items>") {
+                let blocks = extract_top_level_rdf_li_blocks(&content);
+                for block in blocks {
+                    let raw_path = match extract_tag_value(block, "ablFR:filePath") {
+                        Some(v) if !v.is_empty() => v,
+                        _ => continue,
+                    };
+                    let low = raw_path.to_lowercase();
+                    if low.ends_with(".wav")
+                        || low.ends_with(".aif")
+                        || low.ends_with(".aiff")
+                        || low.ends_with(".mp3")
+                        || low.ends_with(".flac")
+                        || low.ends_with(".ogg")
+                        || low.ends_with(".als")
+                        || low.ends_with(".alc")
+                        || low.ends_with(".mid")
+                        || low.ends_with(".asd")
+                    {
+                        continue;
+                    }
+
+                    let colors = extract_colors_from_block(block);
+                    if colors.is_empty() {
+                        continue;
+                    }
+
+                    let (clean_name, kind) = classify_and_clean_ableton_file(&raw_path);
+                    if clean_name.is_empty() {
+                        continue;
+                    }
+
+                    let n_entry = name_colors.entry(clean_name.to_lowercase()).or_default();
+                    for &c in &colors {
+                        if !n_entry.contains(&c) {
+                            n_entry.push(c);
+                        }
+                    }
+
+                    for &color_idx in &colors {
+                        let dedup_key = format!("file:{}", clean_name.to_lowercase());
+                        if seen_per_color[color_idx as usize].insert(dedup_key) {
+                            groups[color_idx as usize].items.push(AbletonTaggedItem {
+                                name: clean_name.clone(),
+                                search_query: clean_name.clone(),
+                                vendor: None,
+                                kind: kind.clone(),
+                                color_index: color_idx,
+                                color_hex: ABLETON_COLOR_HEX[color_idx as usize].to_string(),
+                            });
+                        }
                     }
                 }
             }
         }
     }
 
+    // Sort items within each color group: Plugins first, then Presets/Racks, alphabetically
     for g in &mut groups {
-        g.items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        g.items.sort_by(|a, b| {
+            let a_is_plugin = a.vendor.is_some();
+            let b_is_plugin = b.vendor.is_some();
+            b_is_plugin
+                .cmp(&a_is_plugin)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
     }
 
-    AbletonCollectionsReport {
+    let report = AbletonCollectionsReport {
         user_library_path: user_lib.map(|p| p.to_string_lossy().to_string()),
+        plugins_db_path: db_path_opt.map(|p| p.to_string_lossy().to_string()),
+        plugins_db_count: db_plugins.len(),
         xmp_files_read: xmp_read,
         collections: groups,
-    }
+    };
+
+    (report, db_plugins, dev_id_colors, name_colors)
 }
 
 // =========================================================================
-// Plugin Scanner (Grouped by Company + Cross-referenced with Ableton Colors)
+// Plugin Scanner (Ableton Live-plugins-1.db Primary + Filesystem Fallback)
 // =========================================================================
 
-fn collect_plugins_in_dir(
+fn collect_plugins_in_dir_fs(
     dir: &Path,
     root_dir: &Path,
     ext: &str,
     format_label: &str,
     depth: usize,
     seen: &mut HashSet<String>,
-    color_map: &HashMap<String, (u8, String, String)>,
+    name_colors: &HashMap<String, Vec<u8>>,
     out: &mut Vec<ScannedPlugin>,
 ) {
     if depth == 0 || !dir.exists() {
@@ -1315,26 +1409,28 @@ fn collect_plugins_in_dir(
                 let clean = file_name[..file_name.len() - ext.len()].trim().to_string();
                 let key = clean.to_lowercase();
                 if !clean.is_empty() && seen.insert(key.clone()) {
-                    let vendor = detect_plugin_vendor(&path, root_dir, &clean);
-                    let color_info = color_map.get(&key);
+                    let vendor = detect_plugin_vendor_fs(&path, root_dir, &clean);
+                    let first_color = name_colors.get(&key).and_then(|v| v.first().copied());
                     out.push(ScannedPlugin {
                         name: clean,
                         vendor,
                         format: format_label.to_string(),
-                        color_index: color_info.map(|c| c.0),
-                        color_hex: color_info.map(|c| c.1.clone()),
-                        collection_name: color_info.map(|c| c.2.clone()),
+                        color_index: first_color,
+                        color_hex: first_color.map(|c| ABLETON_COLOR_HEX[c as usize].to_string()),
+                        collection_name: first_color
+                            .map(|c| ABLETON_COLOR_DEFAULT_NAMES[c as usize].to_string()),
+                        source: "filesystem".to_string(),
                     });
                 }
             } else if path.is_dir() {
-                collect_plugins_in_dir(
+                collect_plugins_in_dir_fs(
                     &path,
                     root_dir,
                     ext,
                     format_label,
                     depth - 1,
                     seen,
-                    color_map,
+                    name_colors,
                     out,
                 );
             }
@@ -1345,52 +1441,97 @@ fn collect_plugins_in_dir(
 #[tauri::command]
 fn scan_installed_plugins(state: tauri::State<'_, Arc<Mutex<SharedState>>>) -> Vec<ScannedPlugin> {
     let custom_lib = state.lock().unwrap().config.ableton_user_library.clone();
-    let report = build_ableton_collections_report(custom_lib.as_deref());
+    let (_report, db_plugins, dev_id_colors, name_colors) =
+        build_ableton_collections_data(custom_lib.as_deref());
 
-    let mut color_map: HashMap<String, (u8, String, String)> = HashMap::new();
-    for col in &report.collections {
-        for item in &col.items {
-            color_map
-                .entry(item.name.to_lowercase())
-                .or_insert_with(|| (col.color_index, col.hex.clone(), col.name.clone()));
+    let mut results: Vec<ScannedPlugin> = Vec::new();
+
+    // Primary: Ableton Live-plugins-1.db (exact Ableton browser names & vendors!)
+    if !db_plugins.is_empty() {
+        let has_any_enabled = db_plugins.iter().any(|p| p.enabled);
+        let mut seen_names: HashMap<String, usize> = HashMap::new();
+
+        for rec in &db_plugins {
+            if has_any_enabled && !rec.enabled {
+                continue;
+            }
+            let dev_key = rec.dev_identifier.to_lowercase();
+            let name_key = format!("{}::{}", rec.vendor.to_lowercase(), rec.name.to_lowercase());
+
+            let first_color = dev_id_colors
+                .get(&dev_key)
+                .and_then(|v| v.first().copied())
+                .or_else(|| {
+                    name_colors
+                        .get(&rec.name.to_lowercase())
+                        .and_then(|v| v.first().copied())
+                });
+
+            let item = ScannedPlugin {
+                name: rec.name.clone(),
+                vendor: rec.vendor.clone(),
+                format: rec.format.clone(),
+                color_index: first_color,
+                color_hex: first_color.map(|c| ABLETON_COLOR_HEX[c as usize].to_string()),
+                collection_name: first_color
+                    .map(|c| ABLETON_COLOR_DEFAULT_NAMES[c as usize].to_string()),
+                source: "ableton_db".to_string(),
+            };
+
+            if let Some(&existing_idx) = seen_names.get(&name_key) {
+                // Prefer VST3 over VST2 if same vendor+name exists twice
+                let existing_is_vst3 = results[existing_idx].format.starts_with("VST3");
+                let new_is_vst3 = item.format.starts_with("VST3");
+                if new_is_vst3 && !existing_is_vst3 {
+                    results[existing_idx] = item;
+                } else if results[existing_idx].color_index.is_none() && item.color_index.is_some()
+                {
+                    results[existing_idx].color_index = item.color_index;
+                    results[existing_idx].color_hex = item.color_hex;
+                    results[existing_idx].collection_name = item.collection_name;
+                }
+            } else {
+                seen_names.insert(name_key, results.len());
+                results.push(item);
+            }
         }
     }
 
-    let mut seen = HashSet::new();
-    let mut results = Vec::new();
-
-    #[cfg(windows)]
-    {
-        let vst3_dirs = [
-            PathBuf::from(r"C:\Program Files\Common Files\VST3"),
-            PathBuf::from(r"C:\Program Files (x86)\Common Files\VST3"),
-        ];
-        for d in &vst3_dirs {
-            collect_plugins_in_dir(d, d, ".vst3", "VST3", 4, &mut seen, &color_map, &mut results);
+    // Fallback: Filesystem scan if Ableton DB wasn't found
+    if results.is_empty() {
+        let mut seen = HashSet::new();
+        #[cfg(windows)]
+        {
+            let vst3_dirs = [
+                PathBuf::from(r"C:\Program Files\Common Files\VST3"),
+                PathBuf::from(r"C:\Program Files (x86)\Common Files\VST3"),
+            ];
+            for d in &vst3_dirs {
+                collect_plugins_in_dir_fs(d, d, ".vst3", "VST3", 4, &mut seen, &name_colors, &mut results);
+            }
+            let vst2_dirs = [
+                PathBuf::from(r"C:\Program Files\VSTPlugins"),
+                PathBuf::from(r"C:\Program Files\Steinberg\VSTPlugins"),
+                PathBuf::from(r"C:\Program Files\Common Files\VST2"),
+            ];
+            for d in &vst2_dirs {
+                collect_plugins_in_dir_fs(d, d, ".dll", "VST2", 3, &mut seen, &name_colors, &mut results);
+            }
         }
-        let vst2_dirs = [
-            PathBuf::from(r"C:\Program Files\VSTPlugins"),
-            PathBuf::from(r"C:\Program Files\Steinberg\VSTPlugins"),
-            PathBuf::from(r"C:\Program Files\Common Files\VST2"),
-        ];
-        for d in &vst2_dirs {
-            collect_plugins_in_dir(d, d, ".dll", "VST2", 3, &mut seen, &color_map, &mut results);
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let mut vst3_dirs = vec![PathBuf::from("/Library/Audio/Plug-Ins/VST3")];
-        let mut au_dirs = vec![PathBuf::from("/Library/Audio/Plug-Ins/Components")];
-        if let Some(home) = dirs::home_dir() {
-            vst3_dirs.push(home.join("Library/Audio/Plug-Ins/VST3"));
-            au_dirs.push(home.join("Library/Audio/Plug-Ins/Components"));
-        }
-        for d in &vst3_dirs {
-            collect_plugins_in_dir(d, d, ".vst3", "VST3", 4, &mut seen, &color_map, &mut results);
-        }
-        for d in &au_dirs {
-            collect_plugins_in_dir(d, d, ".component", "AU", 2, &mut seen, &color_map, &mut results);
+        #[cfg(target_os = "macos")]
+        {
+            let mut vst3_dirs = vec![PathBuf::from("/Library/Audio/Plug-Ins/VST3")];
+            let mut au_dirs = vec![PathBuf::from("/Library/Audio/Plug-Ins/Components")];
+            if let Some(home) = dirs::home_dir() {
+                vst3_dirs.push(home.join("Library/Audio/Plug-Ins/VST3"));
+                au_dirs.push(home.join("Library/Audio/Plug-Ins/Components"));
+            }
+            for d in &vst3_dirs {
+                collect_plugins_in_dir_fs(d, d, ".vst3", "VST3", 4, &mut seen, &name_colors, &mut results);
+            }
+            for d in &au_dirs {
+                collect_plugins_in_dir_fs(d, d, ".component", "AU", 2, &mut seen, &name_colors, &mut results);
+            }
         }
     }
 
@@ -1420,7 +1561,8 @@ fn scan_ableton_collections(
     let effective = custom_path
         .filter(|s| !s.trim().is_empty())
         .or(fallback);
-    build_ableton_collections_report(effective.as_deref())
+    let (report, _, _, _) = build_ableton_collections_data(effective.as_deref());
+    report
 }
 
 // =========================================================================
