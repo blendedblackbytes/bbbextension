@@ -3,7 +3,7 @@ const { listen } = window.__TAURI__.event;
 
 const MAX_ITEMS = 12;
 const PALETTE = [
-  "#e4e4e7", // White/Default
+  "#e4e4e7", // Default
   "#f87171", // Red
   "#fb923c", // Orange
   "#facc15", // Yellow
@@ -28,11 +28,16 @@ let config = {
   trigger: "middle_click",
   esc_closes_plugin: true,
   search_delay_ms: 350,
+  ableton_user_library: null,
   items: [],
 };
 
 let selectedColor = PALETTE[0];
 let scannedPlugins = [];
+let collapsedVendors = new Set();
+let allCollapsed = false;
+let collectionsReport = null;
+let selectedColorTag = "all";
 let toastTimer = null;
 
 const slotCounter = document.getElementById("slot-counter");
@@ -48,18 +53,26 @@ const scannedList = document.getElementById("scanned-list");
 const scanFilter = document.getElementById("scan-filter");
 const scanCount = document.getElementById("scan-count");
 const btnScan = document.getElementById("btn-scan");
+const btnToggleVendors = document.getElementById("btn-toggle-vendors");
 const btnOpenFolder = document.getElementById("btn-open-folder");
+const colorFilter = document.getElementById("color-filter");
+const btnLoadColors = document.getElementById("btn-load-colors");
+const colorChips = document.getElementById("color-chips");
+const colorMeta = document.getElementById("color-meta");
+const colorItemsList = document.getElementById("color-items-list");
 const prefTrigger = document.getElementById("pref-trigger");
 const prefEsc = document.getElementById("pref-esc");
 const prefDelay = document.getElementById("pref-delay");
 const prefDelayVal = document.getElementById("pref-delay-val");
+const prefUserLib = document.getElementById("pref-userlib");
+const btnSaveUserLib = document.getElementById("btn-save-userlib");
 const toastEl = document.getElementById("toast");
 
 function showToast(msg) {
   toastEl.textContent = msg;
   toastEl.classList.add("show");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => toastEl.classList.remove("show"), 1800);
+  toastTimer = setTimeout(() => toastEl.classList.remove("show"), 1900);
 }
 
 async function persistConfig(msg) {
@@ -84,7 +97,7 @@ function addPluginItem({ label, search_query, result_index = 1, color = selected
     label: cleanLabel,
     search_query: cleanQuery,
     result_index: Number(result_index) || 1,
-    color,
+    color: color || selectedColor,
   });
   persistConfig(`'${cleanLabel}' 추가됨`);
 }
@@ -129,7 +142,7 @@ function renderMenuList() {
   menuList.innerHTML = "";
   if (count === 0) {
     menuList.innerHTML =
-      `<div class="empty-msg">아직 등록된 플러그인이 없습니다.<br/>위 입력창이나 오른쪽 <b>내 PC 스캔</b>으로 하나씩 등록해 보세요.</div>`;
+      `<div class="empty-msg">아직 등록된 플러그인이 없습니다.<br/>위 입력창, <b>회사별 스캔</b>, 또는 <b>컬러 태그</b> 탭에서 등록해 보세요.</div>`;
     return;
   }
 
@@ -203,43 +216,195 @@ function renderMenuList() {
 function renderScannedList() {
   const kw = scanFilter.value.trim().toLowerCase();
   const filtered = scannedPlugins.filter((p) =>
-    p.name.toLowerCase().includes(kw) || p.format.toLowerCase().includes(kw)
+    p.name.toLowerCase().includes(kw) ||
+    p.vendor.toLowerCase().includes(kw) ||
+    p.format.toLowerCase().includes(kw)
   );
-  scanCount.textContent = scannedPlugins.length ? `(${filtered.length}개)` : "";
 
+  btnToggleVendors.style.display = scannedPlugins.length ? "inline-block" : "none";
   scannedList.innerHTML = "";
+
   if (scannedPlugins.length === 0) {
+    scanCount.textContent = "";
     scannedList.innerHTML =
-      `<div class="empty-msg">위 <b>내 PC 스캔</b> 버튼을 누르면 설치된 플러그인을 불러와 원클릭으로 등록할 수 있습니다.</div>`;
+      `<div class="empty-msg">위 <b>내 PC 스캔</b> 버튼을 누르면 Ableton처럼 회사별로 정리된 VST3/AU/VST2 목록을 불러옵니다.</div>`;
     return;
   }
   if (filtered.length === 0) {
+    scanCount.textContent = "(0개)";
     scannedList.innerHTML = `<div class="empty-msg">일치하는 플러그인이 없습니다.</div>`;
     return;
   }
 
-  filtered.slice(0, 120).forEach((p) => {
+  // Group by vendor
+  const byVendor = new Map();
+  filtered.forEach((p) => {
+    const v = p.vendor || "기타 (Other)";
+    if (!byVendor.has(v)) byVendor.set(v, []);
+    byVendor.get(v).push(p);
+  });
+
+  scanCount.textContent = `(${byVendor.size}개 회사 · ${filtered.length}개)`;
+
+  byVendor.forEach((plugins, vendor) => {
+    const group = document.createElement("div");
+    const isCollapsed = !kw && collapsedVendors.has(vendor);
+    group.className = "vendor-group" + (isCollapsed ? " collapsed" : "");
+
+    const header = document.createElement("button");
+    header.className = "vendor-header";
+    header.innerHTML = `
+      <span>${escapeHtml(vendor)}</span>
+      <span class="vendor-meta"><span>${plugins.length}</span><span>${isCollapsed ? "▸" : "▾"}</span></span>
+    `;
+    header.addEventListener("click", () => {
+      if (collapsedVendors.has(vendor)) collapsedVendors.delete(vendor);
+      else collapsedVendors.add(vendor);
+      renderScannedList();
+    });
+
+    const body = document.createElement("div");
+    body.className = "vendor-body";
+
+    plugins.forEach((p) => {
+      const row = document.createElement("div");
+      row.className = "scanned-row";
+
+      const left = document.createElement("div");
+      left.className = "scanned-left";
+
+      if (p.color_hex) {
+        const dot = document.createElement("span");
+        dot.className = "item-dot";
+        dot.style.background = p.color_hex;
+        dot.title = `Ableton 태그: ${p.collection_name || ""}`;
+        left.appendChild(dot);
+      }
+
+      const nameEl = document.createElement("span");
+      nameEl.className = "scanned-name";
+      nameEl.textContent = p.name;
+      left.appendChild(nameEl);
+
+      const fmtEl = document.createElement("span");
+      fmtEl.className = "badge-fmt";
+      fmtEl.textContent = p.format;
+      left.appendChild(fmtEl);
+
+      const btn = document.createElement("button");
+      btn.className = "btn-mini-add";
+      btn.textContent = "+ 등록";
+      btn.addEventListener("click", () => {
+        addPluginItem({
+          label: p.name,
+          search_query: p.name,
+          result_index: 1,
+          color: p.color_hex || selectedColor,
+        });
+      });
+
+      row.append(left, btn);
+      body.appendChild(row);
+    });
+
+    group.append(header, body);
+    scannedList.appendChild(group);
+  });
+}
+
+function renderColorCollections() {
+  colorChips.innerHTML = "";
+  colorItemsList.innerHTML = "";
+
+  if (!collectionsReport) {
+    colorMeta.textContent = "";
+    colorItemsList.innerHTML =
+      `<div class="empty-msg"><b>컬러 태그 불러오기</b>를 누르면 Ableton의 7색 Collections에 등록해둔 플러그인·디바이스를 색상 그대로 가져옵니다.</div>`;
+    return;
+  }
+
+  const totalItems = collectionsReport.collections.reduce((acc, g) => acc + g.items.length, 0);
+  colorMeta.textContent = collectionsReport.user_library_path
+    ? `User Library: ${collectionsReport.user_library_path} (XMP ${collectionsReport.xmp_files_read}개 읽음 · 총 ${totalItems}개)`
+    : "Ableton User Library를 찾지 못했습니다. [동작 설정] 탭에서 경로를 직접 지정해 주세요.";
+
+  // "All" chip
+  const allChip = document.createElement("button");
+  allChip.className = "color-chip" + (selectedColorTag === "all" ? " active" : "");
+  allChip.textContent = `전체 (${totalItems})`;
+  allChip.addEventListener("click", () => {
+    selectedColorTag = "all";
+    renderColorCollections();
+  });
+  colorChips.appendChild(allChip);
+
+  collectionsReport.collections.forEach((col) => {
+    const chip = document.createElement("button");
+    chip.className = "color-chip" + (selectedColorTag === col.color_index ? " active" : "");
+    chip.innerHTML = `<span class="color-chip-dot" style="background:${col.hex}"></span>${escapeHtml(col.name)} (${col.items.length})`;
+    chip.addEventListener("click", () => {
+      selectedColorTag = col.color_index;
+      renderColorCollections();
+    });
+    colorChips.appendChild(chip);
+  });
+
+  const kw = colorFilter.value.trim().toLowerCase();
+  const visibleGroups = selectedColorTag === "all"
+    ? collectionsReport.collections
+    : collectionsReport.collections.filter((g) => g.color_index === selectedColorTag);
+
+  const items = [];
+  visibleGroups.forEach((g) => {
+    g.items.forEach((it) => {
+      if (!kw || it.name.toLowerCase().includes(kw) || g.name.toLowerCase().includes(kw)) {
+        items.push({ ...it, collectionName: g.name });
+      }
+    });
+  });
+
+  if (items.length === 0) {
+    colorItemsList.innerHTML =
+      `<div class="empty-msg">표시할 컬러 태그 항목이 없습니다.<br/>(Ableton에서 플러그인을 1~7번 컬러 태그에 지정했는지, User Library 경로가 맞는지 확인해 주세요.)</div>`;
+    return;
+  }
+
+  items.slice(0, 200).forEach((it) => {
     const row = document.createElement("div");
     row.className = "scanned-row";
 
     const left = document.createElement("div");
-    left.className = "scanned-name";
-    left.innerHTML = `${escapeHtml(p.name)}<span class="badge-fmt">${p.format}</span>`;
+    left.className = "scanned-left";
+
+    const dot = document.createElement("span");
+    dot.className = "item-dot";
+    dot.style.background = it.color_hex;
+    left.appendChild(dot);
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "scanned-name";
+    nameEl.textContent = it.name;
+    left.appendChild(nameEl);
+
+    const fmtEl = document.createElement("span");
+    fmtEl.className = "badge-fmt";
+    fmtEl.textContent = it.kind;
+    left.appendChild(fmtEl);
 
     const btn = document.createElement("button");
     btn.className = "btn-mini-add";
     btn.textContent = "+ 등록";
     btn.addEventListener("click", () => {
       addPluginItem({
-        label: p.name,
-        search_query: p.name,
+        label: it.name,
+        search_query: it.search_query,
         result_index: 1,
-        color: selectedColor,
+        color: it.color_hex,
       });
     });
 
     row.append(left, btn);
-    scannedList.appendChild(row);
+    colorItemsList.appendChild(row);
   });
 }
 
@@ -248,6 +413,7 @@ function renderPrefs() {
   prefEsc.checked = Boolean(config.esc_closes_plugin);
   prefDelay.value = config.search_delay_ms || 350;
   prefDelayVal.textContent = `${prefDelay.value}ms`;
+  prefUserLib.value = config.ableton_user_library || "";
 }
 
 function renderAll() {
@@ -283,8 +449,10 @@ btnScan.addEventListener("click", async () => {
   btnScan.textContent = "스캔 중...";
   try {
     scannedPlugins = await invoke("scan_installed_plugins");
+    collapsedVendors.clear();
+    allCollapsed = false;
     renderScannedList();
-    showToast(`${scannedPlugins.length}개 플러그인 발견`);
+    showToast(`${scannedPlugins.length}개 플러그인 회사별 분류 완료`);
   } catch (e) {
     showToast("스캔 실패");
   } finally {
@@ -293,7 +461,36 @@ btnScan.addEventListener("click", async () => {
   }
 });
 
+btnToggleVendors.addEventListener("click", () => {
+  allCollapsed = !allCollapsed;
+  collapsedVendors.clear();
+  if (allCollapsed) {
+    scannedPlugins.forEach((p) => collapsedVendors.add(p.vendor || "기타 (Other)"));
+  }
+  renderScannedList();
+});
+
+btnLoadColors.addEventListener("click", async () => {
+  btnLoadColors.disabled = true;
+  btnLoadColors.textContent = "불러오는 중...";
+  try {
+    collectionsReport = await invoke("scan_ableton_collections", {
+      customPath: config.ableton_user_library || null,
+    });
+    selectedColorTag = "all";
+    renderColorCollections();
+    const total = collectionsReport.collections.reduce((a, g) => a + g.items.length, 0);
+    showToast(`컬러 태그 항목 ${total}개 불러옴`);
+  } catch (e) {
+    showToast("컬러 태그 불러오기 실패");
+  } finally {
+    btnLoadColors.disabled = false;
+    btnLoadColors.textContent = "컬러 태그 불러오기";
+  }
+});
+
 scanFilter.addEventListener("input", renderScannedList);
+colorFilter.addEventListener("input", renderColorCollections);
 btnOpenFolder.addEventListener("click", () => invoke("open_config_dir"));
 
 prefTrigger.addEventListener("change", () => {
@@ -312,6 +509,12 @@ prefDelay.addEventListener("input", () => {
 prefDelay.addEventListener("change", () => {
   config.search_delay_ms = Number(prefDelay.value);
   persistConfig(`검색 대기 시간 ${prefDelay.value}ms 저장됨`);
+});
+
+btnSaveUserLib.addEventListener("click", () => {
+  const val = prefUserLib.value.trim();
+  config.ableton_user_library = val || null;
+  persistConfig("User Library 경로 저장됨");
 });
 
 document.querySelectorAll(".tab").forEach((tabBtn) => {

@@ -1,0 +1,49 @@
+name: Build macOS Only
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'macOS Runner 선택 (대기열이 막히면 다른 러너로 변경)'
+        required: true
+        default: 'macos-15'
+        type: choice
+        options:
+          - macos-15
+          - macos-15-intel
+          - macos-26-intel
+          - macos-latest
+      target:
+        description: 'macOS 빌드 타겟'
+        required: true
+        default: 'universal-apple-darwin'
+        type: choice
+        options:
+          - universal-apple-darwin
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+
+jobs:
+  build-macos:
+    permissions:
+      contents: write
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: npm install
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: v__VERSION__
+          releaseName: 'BBB Extension v__VERSION__'
+          releaseBody: 'BBB Extension macOS(.dmg) 빌드입니다.'
+          releaseDraft: true
+          prerelease: true
+          args: --target ${{ inputs.target || 'universal-apple-darwin' }}

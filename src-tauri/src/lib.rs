@@ -1,8 +1,8 @@
-use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 use rdev::{listen, Button, Event, EventType, Key as RdevKey};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
-use std::fs;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -15,6 +15,20 @@ use tauri::{
 };
 
 pub const MAX_ITEMS: usize = 12;
+
+const ABLETON_COLOR_HEX: [&str; 7] = [
+    "#f87171", // 0 Red
+    "#fb923c", // 1 Orange
+    "#facc15", // 2 Yellow
+    "#4ade80", // 3 Green
+    "#60a5fa", // 4 Blue
+    "#c084fc", // 5 Purple
+    "#94a3b8", // 6 Grey
+];
+
+const ABLETON_COLOR_DEFAULT_NAMES: [&str; 7] = [
+    "Red", "Orange", "Yellow", "Green", "Blue", "Purple", "Grey",
+];
 
 fn default_result_index() -> u32 {
     1
@@ -34,6 +48,8 @@ pub struct AppConfig {
     pub trigger: String, // "middle_click" | "alt_right_click"
     pub esc_closes_plugin: bool,
     pub search_delay_ms: u64,
+    #[serde(default)]
+    pub ableton_user_library: Option<String>,
     pub items: Vec<PluginItem>,
 }
 
@@ -43,7 +59,8 @@ impl Default for AppConfig {
             trigger: "middle_click".to_string(),
             esc_closes_plugin: true,
             search_delay_ms: 350,
-            items: Vec::new(), // Starts empty; user registers plugins easily via Manager
+            ableton_user_library: None,
+            items: Vec::new(),
         }
     }
 }
@@ -51,7 +68,35 @@ impl Default for AppConfig {
 #[derive(Debug, Clone, Serialize)]
 pub struct ScannedPlugin {
     pub name: String,
+    pub vendor: String,
     pub format: String,
+    pub color_index: Option<u8>,
+    pub color_hex: Option<String>,
+    pub collection_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AbletonTaggedItem {
+    pub name: String,
+    pub search_query: String,
+    pub kind: String,
+    pub color_index: u8,
+    pub color_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AbletonCollectionGroup {
+    pub color_index: u8,
+    pub name: String,
+    pub hex: String,
+    pub items: Vec<AbletonTaggedItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AbletonCollectionsReport {
+    pub user_library_path: Option<String>,
+    pub xmp_files_read: usize,
+    pub collections: Vec<AbletonCollectionGroup>,
 }
 
 struct SharedState {
@@ -101,6 +146,10 @@ fn load_or_create_config() -> AppConfig {
     let _ = save_config_to_disk(&default_cfg);
     default_cfg
 }
+
+// =========================================================================
+// OS-Specific Window Detection & Direct Keyboard Input (Zero Clipboard!)
+// =========================================================================
 
 #[cfg(windows)]
 fn is_ableton_active() -> bool {
@@ -188,6 +237,122 @@ fn close_ableton_plugin_window_if_focused() -> bool {
     }
 }
 
+#[cfg(windows)]
+fn win_send_inputs(inputs: &[windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT]) {
+    use std::mem::size_of;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT};
+    unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        );
+    }
+}
+
+#[cfg(windows)]
+fn win_vk_input(vk: u16, key_up: bool) -> windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MapVirtualKeyW, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+    };
+    let scan = unsafe { MapVirtualKeyW(vk as u32, 0) as u16 };
+    let flags = if key_up { KEYEVENTF_KEYUP } else { 0 };
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+#[cfg(windows)]
+fn win_unicode_input(
+    code_unit: u16,
+    key_up: bool,
+) -> windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+    };
+    let flags = if key_up {
+        KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+    } else {
+        KEYEVENTF_UNICODE
+    };
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: 0,
+                wScan: code_unit,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+#[cfg(windows)]
+fn trigger_ableton_browser_load(query: &str, delay_ms: u64, result_index: u32) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        VK_BACK, VK_CONTROL, VK_DOWN, VK_RETURN,
+    };
+
+    focus_ableton_main_window();
+    thread::sleep(Duration::from_millis(95));
+
+    // Ctrl + F (real Virtual Key codes, immune to IME and never touches clipboard)
+    win_send_inputs(&[
+        win_vk_input(VK_CONTROL, false),
+        win_vk_input(0x46, false), // 'F'
+        win_vk_input(0x46, true),
+        win_vk_input(VK_CONTROL, true),
+    ]);
+    thread::sleep(Duration::from_millis(120));
+
+    // Ctrl + A then Backspace to clear any prior query cleanly
+    win_send_inputs(&[
+        win_vk_input(VK_CONTROL, false),
+        win_vk_input(0x41, false), // 'A'
+        win_vk_input(0x41, true),
+        win_vk_input(VK_CONTROL, true),
+    ]);
+    thread::sleep(Duration::from_millis(30));
+
+    win_send_inputs(&[win_vk_input(VK_BACK, false), win_vk_input(VK_BACK, true)]);
+    thread::sleep(Duration::from_millis(40));
+
+    // Direct KEYEVENTF_UNICODE typing: never touches clipboard & ignores Korean IME state!
+    for unit in query.encode_utf16() {
+        win_send_inputs(&[
+            win_unicode_input(unit, false),
+            win_unicode_input(unit, true),
+        ]);
+        thread::sleep(Duration::from_millis(4));
+    }
+
+    // Wait for Ableton browser filter results
+    thread::sleep(Duration::from_millis(delay_ms));
+
+    // Select N-th search result
+    for _ in 0..result_index {
+        win_send_inputs(&[win_vk_input(VK_DOWN, false), win_vk_input(VK_DOWN, true)]);
+        thread::sleep(Duration::from_millis(60));
+    }
+
+    thread::sleep(Duration::from_millis(45));
+    win_send_inputs(&[
+        win_vk_input(VK_RETURN, false),
+        win_vk_input(VK_RETURN, true),
+    ]);
+}
+
 #[cfg(target_os = "macos")]
 fn is_ableton_active() -> bool {
     use std::process::Command;
@@ -243,16 +408,860 @@ fn close_ableton_plugin_window_if_focused() -> bool {
     false
 }
 
+#[cfg(target_os = "macos")]
+fn trigger_ableton_browser_load(query: &str, delay_ms: u64, result_index: u32) {
+    use enigo::{Direction, Enigo, Key, Keyboard, Settings};
+
+    focus_ableton_main_window();
+    thread::sleep(Duration::from_millis(95));
+
+    if let Ok(mut enigo) = Enigo::new(&Settings::default()) {
+        // Cmd + F
+        let _ = enigo.key(Key::Meta, Direction::Press);
+        let _ = enigo.key(Key::Unicode('f'), Direction::Click);
+        let _ = enigo.key(Key::Meta, Direction::Release);
+        thread::sleep(Duration::from_millis(120));
+
+        // Cmd + A, Backspace
+        let _ = enigo.key(Key::Meta, Direction::Press);
+        let _ = enigo.key(Key::Unicode('a'), Direction::Click);
+        let _ = enigo.key(Key::Meta, Direction::Release);
+        thread::sleep(Duration::from_millis(30));
+        let _ = enigo.key(Key::Backspace, Direction::Click);
+        thread::sleep(Duration::from_millis(40));
+
+        // Direct CGEvent Unicode string input (zero clipboard, IME-safe)
+        let _ = enigo.text(query);
+        thread::sleep(Duration::from_millis(delay_ms));
+
+        for _ in 0..result_index {
+            let _ = enigo.key(Key::DownArrow, Direction::Click);
+            thread::sleep(Duration::from_millis(60));
+        }
+
+        thread::sleep(Duration::from_millis(45));
+        let _ = enigo.key(Key::Return, Direction::Click);
+    }
+}
+
 #[cfg(not(any(windows, target_os = "macos")))]
 fn is_ableton_active() -> bool {
     true
 }
 #[cfg(not(any(windows, target_os = "macos")))]
-fn focus_ableton_main_window() {}
-#[cfg(not(any(windows, target_os = "macos")))]
 fn close_ableton_plugin_window_if_focused() -> bool {
     false
 }
+#[cfg(not(any(windows, target_os = "macos")))]
+fn trigger_ableton_browser_load(_query: &str, _delay_ms: u64, _result_index: u32) {}
+
+// =========================================================================
+// Vendor / Company Detection (moduleinfo.json + PE .rsrc + Plist + Smart Map)
+// =========================================================================
+
+fn normalize_vendor_name(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    for suffix in [
+        ", Inc.",
+        " Inc.",
+        ", Inc",
+        " Inc",
+        ", LLC",
+        " LLC",
+        ", Ltd.",
+        " Ltd.",
+        ", Ltd",
+        " Ltd",
+        " GmbH & Co. KG",
+        " GmbH",
+        " Co., Ltd.",
+        " Co.",
+        " S.A.S.",
+        " B.V.",
+        " AB",
+        " AG",
+        " Pty Ltd",
+    ] {
+        if s.len() > suffix.len() && s.ends_with(suffix) {
+            s = s[..s.len() - suffix.len()].trim_end_matches([',', ' ']).to_string();
+        }
+    }
+    let lower = s.to_lowercase();
+    if lower.contains("universal audio") || lower == "uaudio" {
+        return "Universal Audio".to_string();
+    }
+    if lower.contains("fabfilter") {
+        return "FabFilter".to_string();
+    }
+    if lower.contains("izotope") {
+        return "iZotope".to_string();
+    }
+    if lower.contains("xfer") {
+        return "Xfer Records".to_string();
+    }
+    if lower.contains("valhalla") {
+        return "Valhalla DSP".to_string();
+    }
+    if lower.contains("native instruments") {
+        return "Native Instruments".to_string();
+    }
+    if lower.contains("cableguys") {
+        return "Cableguys".to_string();
+    }
+    if lower.contains("softube") {
+        return "Softube".to_string();
+    }
+    if lower.contains("soundtoys") {
+        return "Soundtoys".to_string();
+    }
+    if lower.contains("sylredhel") {
+        return "Sylredhel".to_string();
+    }
+    if lower.contains("arturia") {
+        return "Arturia".to_string();
+    }
+    if lower.contains("waves audio") || lower == "waves" {
+        return "Waves".to_string();
+    }
+    if lower.contains("solid state logic") {
+        return "Solid State Logic".to_string();
+    }
+    if lower.contains("plugin alliance") || lower.contains("brainworx") {
+        return "Plugin Alliance".to_string();
+    }
+    s
+}
+
+fn read_vendor_from_moduleinfo(bundle_path: &Path) -> Option<String> {
+    let candidates = [
+        bundle_path.join("Contents").join("Resources").join("moduleinfo.json"),
+        bundle_path.join("Contents").join("moduleinfo.json"),
+    ];
+    for p in &candidates {
+        if let Ok(text) = fs::read_to_string(p) {
+            // Simple robust extraction of "Vendor": "..." inside "Factory Info"
+            if let Some(fi_pos) = text.find("\"Factory Info\"") {
+                let slice = &text[fi_pos..];
+                if let Some(v_pos) = slice.find("\"Vendor\"") {
+                    let after = &slice[v_pos + 8..];
+                    if let Some(colon) = after.find(':') {
+                        let rest = after[colon + 1..].trim_start();
+                        if let Some(stripped) = rest.strip_prefix('"') {
+                            if let Some(end_q) = stripped.find('"') {
+                                let val = stripped[..end_q].trim();
+                                if !val.is_empty() {
+                                    return Some(normalize_vendor_name(val));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_vendor_from_pe_rsrc(bin_path: &Path) -> Option<String> {
+    let mut f = File::open(bin_path).ok()?;
+    let mut header = [0u8; 4096];
+    let n = f.read(&mut header).ok()?;
+    if n < 64 || &header[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_off = u32::from_le_bytes([header[60], header[61], header[62], header[63]]) as usize;
+    if pe_off + 24 >= n || &header[pe_off..pe_off + 4] != b"PE\0\0" {
+        return None;
+    }
+    let num_sections = u16::from_le_bytes([header[pe_off + 6], header[pe_off + 7]]) as usize;
+    let opt_hdr_size = u16::from_le_bytes([header[pe_off + 20], header[pe_off + 21]]) as usize;
+    let sec_table = pe_off + 24 + opt_hdr_size;
+
+    let mut rsrc_offset: Option<u64> = None;
+    let mut rsrc_size: usize = 0;
+
+    for i in 0..num_sections {
+        let off = sec_table + i * 40;
+        if off + 40 > n {
+            break;
+        }
+        let sec_name = &header[off..off + 8];
+        if sec_name.starts_with(b".rsrc") {
+            let raw_size = u32::from_le_bytes([
+                header[off + 16],
+                header[off + 17],
+                header[off + 18],
+                header[off + 19],
+            ]) as usize;
+            let raw_ptr = u32::from_le_bytes([
+                header[off + 20],
+                header[off + 21],
+                header[off + 22],
+                header[off + 23],
+            ]) as u64;
+            rsrc_offset = Some(raw_ptr);
+            rsrc_size = raw_size.min(1024 * 1024); // Cap at 1MB
+            break;
+        }
+    }
+
+    let raw_ptr = rsrc_offset?;
+    if rsrc_size == 0 {
+        return None;
+    }
+    f.seek(SeekFrom::Start(raw_ptr)).ok()?;
+    let mut buf = vec![0u8; rsrc_size];
+    let read_n = f.read(&mut buf).ok()?;
+    buf.truncate(read_n);
+
+    // Search for UTF-16LE "CompanyName\0"
+    let needle: Vec<u8> = "CompanyName\0"
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+
+    let pos = buf.windows(needle.len()).position(|w| w == needle.as_slice())?;
+    let mut cur = pos + needle.len();
+    // Skip zero-padding (VS_VERSIONINFO aligns value to 4-byte boundary)
+    let max_skip = (cur + 8).min(buf.len());
+    while cur + 1 < max_skip && buf[cur] == 0 && buf[cur + 1] == 0 {
+        cur += 2;
+    }
+    let mut units = Vec::new();
+    while cur + 1 < buf.len() && units.len() < 80 {
+        let u = u16::from_le_bytes([buf[cur], buf[cur + 1]]);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+        cur += 2;
+    }
+    let company = String::from_utf16_lossy(&units).trim().to_string();
+    if company.len() >= 2 && !company.eq_ignore_ascii_case("TODO") {
+        Some(normalize_vendor_name(&company))
+    } else {
+        None
+    }
+}
+
+fn read_vendor_from_plist(bundle_path: &Path) -> Option<String> {
+    let plist_path = bundle_path.join("Contents").join("Info.plist");
+    let text = fs::read_to_string(plist_path).ok()?;
+    // 1. AudioComponents <key>name</key><string>Vendor: Plugin</string>
+    if let Some(pos) = text.find("<key>name</key>") {
+        let rest = &text[pos + 15..];
+        if let Some(s1) = rest.find("<string>") {
+            let after = &rest[s1 + 8..];
+            if let Some(s2) = after.find("</string>") {
+                let val = &after[..s2];
+                if let Some(colon) = val.find(':') {
+                    let v = val[..colon].trim();
+                    if !v.is_empty() {
+                        return Some(normalize_vendor_name(v));
+                    }
+                }
+            }
+        }
+    }
+    // 2. CFBundleIdentifier com.<vendor>.<plugin>
+    if let Some(pos) = text.find("<key>CFBundleIdentifier</key>") {
+        let rest = &text[pos + 29..];
+        if let Some(s1) = rest.find("<string>") {
+            let after = &rest[s1 + 8..];
+            if let Some(s2) = after.find("</string>") {
+                let parts: Vec<&str> = after[..s2].split('.').collect();
+                if parts.len() >= 2 && !parts[1].is_empty() {
+                    let v = parts[1];
+                    let mut chars = v.chars();
+                    let cap = match chars.next() {
+                        None => String::new(),
+                        Some(f) => f.to_uppercase().collect::<String>() + chars.as_str(),
+                    };
+                    return Some(normalize_vendor_name(&cap));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn guess_vendor_from_name(plugin_name: &str) -> Option<String> {
+    let l = plugin_name.to_lowercase();
+    let rules: &[(&[&str], &str)] = &[
+        (&["fabfilter", "pro-q", "pro-l", "pro-c", "pro-r", "pro-mb", "pro-ds", "pro-g", "saturn 2", "timeless", "volcano", "twin 3"], "FabFilter"),
+        (&["uadx", "uad ", "uad-"], "Universal Audio"),
+        (&["serum", "lfotool", "ott", "cthulhu", "nerve"], "Xfer Records"),
+        (&["ozone", "neutron", "nectar", "rx ", "rx10", "rx11", "tonal balance", "neoverb", "vinyl", "trash"], "iZotope"),
+        (&["valhalla"], "Valhalla DSP"),
+        (&["shaperbox", "kickstart", "volumeshaper", "halftime", "filtershaper", "timeshaper"], "Cableguys"),
+        (&["weiss", "softube", "tube-tech", "console 1", "tape", "harmonics"], "Softube"),
+        (&["kontakt", "massive", "fm8", "absynth", "reaktor", "guitar rig", "raum", "replika", "supercharger", "solid bus", "transient master"], "Native Instruments"),
+        (&["decapitator", "echoboy", "little alterboy", "microshift", "crystallizer", "panman", "filterfreak", "phase mistress", "devil-loc", "radiator", "sie-q", "superplate", "effect rack"], "Soundtoys"),
+        (&["origami fairy", "slippery fairy", "sandpaper fairy", "choir fairy", "sine fairy", "kibitz fairy", "tube fairy", "sylredhel"], "Sylredhel"),
+        (&["soothe", "spiff", "bloom"], "oeksound"),
+        (&["arturia", "pigments", "analog lab", "mini v", "prophet", "jup-8", "cs-80", "jun-6", "dx7 v", "piano v"], "Arturia"),
+        (&["waveshell", "waves ", "cla-", "l1 ", "l2 ", "c4 ", "c6 ", "rcomp", "rvox", "h-delay", "j37", "abbey road"], "Waves"),
+        (&["kilohearts", "phase plant", "multipass", "snap heap", "khs "], "Kilohearts"),
+        (&["tdr ", "tokyo dawn"], "Tokyo Dawn Labs"),
+        (&["melda", "mauto", "mcompressor", "mequalizer", "mfreeform"], "MeldaProduction"),
+        (&["bx_", "brainworx", "shadow hills", "elysia", "spl "], "Plugin Alliance"),
+        (&["ssl ", "solid state logic"], "Solid State Logic"),
+        (&["rc-20", "addictive", "xo"], "XLN Audio"),
+        (&["diva", "zebra", "hive", "repro", "satin", "presswerk", "colour copy"], "u-he"),
+        (&["eventide", "blackhole", "h3000", "micro pitch", "shimmerverb"], "Eventide"),
+        (&["trackspacer", "spectre", "cassette"], "Wavesfactory"),
+        (&["gullfoss"], "Soundtheory"),
+        (&["span", "voxengo", "correlometer"], "Voxengo"),
+        (&["omnisphere", "keyscape", "trilian", "stylus"], "Spectrasonics"),
+        (&["vital"], "Vital Audio"),
+        (&["diva", "tyrell"], "u-he"),
+        (&["portal", "thermal", "movement"], "Output"),
+        (&["devious", "infiltrator"], "Devious Machines"),
+        (&["serumfx"], "Xfer Records"),
+    ];
+    for (keywords, vendor) in rules {
+        if keywords.iter().any(|k| l.contains(k)) {
+            return Some((*vendor).to_string());
+        }
+    }
+    None
+}
+
+fn detect_plugin_vendor(path: &Path, root_dir: &Path, clean_name: &str) -> String {
+    // 1. VST3 moduleinfo.json
+    if path.is_dir() {
+        if let Some(v) = read_vendor_from_moduleinfo(path) {
+            return v;
+        }
+    }
+    // 2. macOS Info.plist
+    #[cfg(target_os = "macos")]
+    if path.is_dir() {
+        if let Some(v) = read_vendor_from_plist(path) {
+            return v;
+        }
+    }
+    // 3. Windows PE VersionInfo CompanyName
+    #[cfg(windows)]
+    {
+        if path.is_file() {
+            if let Some(v) = read_vendor_from_pe_rsrc(path) {
+                return v;
+            }
+        } else if path.is_dir() {
+            let win_bin_dir = path.join("Contents").join("x86_64-win");
+            if let Ok(entries) = fs::read_dir(&win_bin_dir) {
+                for e in entries.flatten() {
+                    let p = e.path();
+                    if p.is_file() {
+                        if let Some(v) = read_vendor_from_pe_rsrc(&p) {
+                            return v;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 4. Smart known-vendor dictionary
+    if let Some(v) = guess_vendor_from_name(clean_name) {
+        return v;
+    }
+    // 5. Parent subfolder name under plugin root (e.g., VST3/FabFilter/Pro-Q.vst3)
+    if let Ok(rel) = path.strip_prefix(root_dir) {
+        let comps: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_string())
+            .collect();
+        if comps.len() >= 2 {
+            let folder = comps[0].trim();
+            let lower = folder.to_lowercase();
+            if !folder.is_empty()
+                && !matches!(
+                    lower.as_str(),
+                    "vst" | "vst2" | "vst3" | "plugins" | "plug-ins" | "au" | "components" | "64bit" | "x64"
+                )
+            {
+                return normalize_vendor_name(folder);
+            }
+        }
+    }
+    "기타 (Other)".to_string()
+}
+
+// =========================================================================
+// Ableton Live Collections (7-Color Tags) Reader (.xmp + Library.cfg)
+// =========================================================================
+
+fn find_ableton_user_library(custom_path: Option<&str>) -> Option<PathBuf> {
+    if let Some(c) = custom_path {
+        let trimmed = c.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Some(doc) = dirs::document_dir() {
+            candidates.push(doc.join("Ableton").join("User Library"));
+        }
+        if let Some(home) = dirs::home_dir() {
+            candidates.push(home.join("Documents").join("Ableton").join("User Library"));
+            candidates.push(
+                home.join("OneDrive")
+                    .join("Documents")
+                    .join("Ableton")
+                    .join("User Library"),
+            );
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = dirs::home_dir() {
+            candidates.push(home.join("Music").join("Ableton").join("User Library"));
+        }
+    }
+
+    for p in candidates {
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn read_ableton_collection_names() -> [String; 7] {
+    let mut names: [String; 7] = std::array::from_fn(|i| ABLETON_COLOR_DEFAULT_NAMES[i].to_string());
+
+    // Look for latest Ableton Live Library.cfg to read custom collection labels if UTF-8/ASCII
+    let pref_root: Option<PathBuf> = {
+        #[cfg(windows)]
+        {
+            dirs::config_dir().map(|d| d.join("Ableton"))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            dirs::home_dir().map(|d| d.join("Library").join("Preferences").join("Ableton"))
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            None
+        }
+    };
+
+    if let Some(root) = pref_root {
+        if let Ok(entries) = fs::read_dir(&root) {
+            let mut live_dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .map(|n| n.to_string_lossy().starts_with("Live "))
+                            .unwrap_or(false)
+                })
+                .collect();
+            live_dirs.sort();
+            if let Some(latest) = live_dirs.last() {
+                let cfg_path = latest.join("Preferences").join("Library.cfg");
+                let alt_cfg_path = latest.join("Library.cfg");
+                let target = if cfg_path.exists() {
+                    cfg_path
+                } else {
+                    alt_cfg_path
+                };
+                if let Ok(bytes) = fs::read(&target) {
+                    // Best-effort extraction if XML/text representation exists
+                    if let Ok(text) = String::from_utf8(bytes) {
+                        let mut found_idx = 0usize;
+                        let mut search_from = 0usize;
+                        while found_idx < 7 {
+                            if let Some(pos) = text[search_from..].find("CollectionLabel") {
+                                let abs = search_from + pos;
+                                if let Some(vpos) = text[abs..].find("Value=\"") {
+                                    let val_start = abs + vpos + 7;
+                                    if let Some(vend) = text[val_start..].find('"') {
+                                        let label = text[val_start..val_start + vend].trim();
+                                        if !label.is_empty() {
+                                            names[found_idx] = label.to_string();
+                                        }
+                                        found_idx += 1;
+                                        search_from = val_start + vend;
+                                        continue;
+                                    }
+                                }
+                                search_from = abs + 15;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+fn xml_unescape(input: &str) -> String {
+    let mut s = input
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'");
+    // Simple URL %XX decoding (UTF-8 aware)
+    if s.contains('%') {
+        let bytes = s.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                    if let Ok(val) = u8::from_str_radix(hex, 16) {
+                        out.push(val);
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        if let Ok(decoded) = String::from_utf8(out) {
+            s = decoded;
+        }
+    }
+    s
+}
+
+fn extract_tag_value(block: &str, tag_name: &str) -> Option<String> {
+    let open = format!("<{}>", tag_name);
+    let close = format!("</{}>", tag_name);
+    if let Some(s) = block.find(&open) {
+        let start = s + open.len();
+        if let Some(e) = block[start..].find(&close) {
+            return Some(xml_unescape(block[start..start + e].trim()));
+        }
+    }
+    // Attribute form: ablFR:filePath="..."
+    let attr = format!("{}=\"", tag_name);
+    if let Some(s) = block.find(&attr) {
+        let start = s + attr.len();
+        if let Some(e) = block[start..].find('"') {
+            return Some(xml_unescape(block[start..start + e].trim()));
+        }
+    }
+    None
+}
+
+fn extract_colors_from_block(block: &str) -> Vec<u8> {
+    let mut colors = Vec::new();
+    // Pattern 1: <ablFR:colors> ... <rdf:li>N</rdf:li> ... </ablFR:colors>
+    if let Some(s) = block.find("<ablFR:colors>") {
+        let rest = &block[s + 14..];
+        if let Some(e) = rest.find("</ablFR:colors>") {
+            let inner = &rest[..e];
+            let mut cur = 0;
+            while let Some(li_s) = inner[cur..].find("<rdf:li>") {
+                let val_s = cur + li_s + 8;
+                if let Some(li_e) = inner[val_s..].find("</rdf:li>") {
+                    if let Ok(idx) = inner[val_s..val_s + li_e].trim().parse::<u8>() {
+                        if idx < 7 && !colors.contains(&idx) {
+                            colors.push(idx);
+                        }
+                    }
+                    cur = val_s + li_e;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    // Pattern 2: <ablFR:color>N</ablFR:color> or ablFR:color="N"
+    if let Some(v) = extract_tag_value(block, "ablFR:color") {
+        if let Ok(idx) = v.parse::<u8>() {
+            if idx < 7 && !colors.contains(&idx) {
+                colors.push(idx);
+            }
+        }
+    }
+    colors
+}
+
+fn classify_and_clean_ableton_item(raw_path: &str) -> (String, String) {
+    let file_part = raw_path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(raw_path)
+        .trim();
+    let lower = file_part.to_lowercase();
+    for (ext, kind) in [
+        (".vst3", "VST3"),
+        (".component", "AU"),
+        (".dll", "VST2"),
+        (".vst", "VST2"),
+        (".amxd", "M4L"),
+        (".adv", "Device"),
+        (".adg", "Rack"),
+    ] {
+        if lower.ends_with(ext) {
+            let clean = file_part[..file_part.len() - ext.len()].trim().to_string();
+            return (clean, kind.to_string());
+        }
+    }
+    // Sometimes Live stores device URI or plain name like "FabFilter Pro-Q 4"
+    (file_part.to_string(), "Item".to_string())
+}
+
+fn collect_xmp_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth == 0 || !dir.exists() {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(ext) = p.extension() {
+                    if ext.to_string_lossy().eq_ignore_ascii_case("xmp") {
+                        out.push(p);
+                    }
+                }
+            } else if p.is_dir() {
+                collect_xmp_files(&p, depth - 1, out);
+            }
+        }
+    }
+}
+
+fn build_ableton_collections_report(custom_user_library: Option<&str>) -> AbletonCollectionsReport {
+    let col_names = read_ableton_collection_names();
+    let mut groups: Vec<AbletonCollectionGroup> = (0..7)
+        .map(|i| AbletonCollectionGroup {
+            color_index: i as u8,
+            name: col_names[i].clone(),
+            hex: ABLETON_COLOR_HEX[i].to_string(),
+            items: Vec::new(),
+        })
+        .collect();
+
+    let user_lib = find_ableton_user_library(custom_user_library);
+    let mut xmp_files = Vec::new();
+
+    if let Some(ref lib_path) = user_lib {
+        let info_dir = lib_path.join("Ableton Folder Info");
+        if info_dir.exists() {
+            collect_xmp_files(&info_dir, 4, &mut xmp_files);
+        }
+    }
+
+    let mut seen_per_color: [HashSet<String>; 7] = Default::default();
+    let mut xmp_read = 0usize;
+
+    for xmp in &xmp_files {
+        if let Ok(content) = fs::read_to_string(xmp) {
+            xmp_read += 1;
+            // Split item blocks inside <ablFR:items>
+            let chunks: Vec<&str> = content.split("<rdf:li").collect();
+            for chunk in chunks.iter().skip(1) {
+                let block = chunk.split("</rdf:li>").next().unwrap_or(chunk);
+                let raw_path = match extract_tag_value(block, "ablFR:filePath") {
+                    Some(v) if !v.is_empty() => v,
+                    _ => continue,
+                };
+                // Skip pure audio sample extensions so plugin/device list stays clean
+                let low = raw_path.to_lowercase();
+                if low.ends_with(".wav")
+                    || low.ends_with(".aif")
+                    || low.ends_with(".aiff")
+                    || low.ends_with(".mp3")
+                    || low.ends_with(".flac")
+                    || low.ends_with(".ogg")
+                    || low.ends_with(".als")
+                    || low.ends_with(".alc")
+                    || low.ends_with(".mid")
+                {
+                    continue;
+                }
+
+                let colors = extract_colors_from_block(block);
+                if colors.is_empty() {
+                    continue;
+                }
+
+                let (clean_name, kind) = classify_and_clean_ableton_item(&raw_path);
+                if clean_name.is_empty() {
+                    continue;
+                }
+
+                for color_idx in colors {
+                    let key = clean_name.to_lowercase();
+                    if seen_per_color[color_idx as usize].insert(key) {
+                        groups[color_idx as usize].items.push(AbletonTaggedItem {
+                            name: clean_name.clone(),
+                            search_query: clean_name.clone(),
+                            kind: kind.clone(),
+                            color_index: color_idx,
+                            color_hex: ABLETON_COLOR_HEX[color_idx as usize].to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    for g in &mut groups {
+        g.items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    }
+
+    AbletonCollectionsReport {
+        user_library_path: user_lib.map(|p| p.to_string_lossy().to_string()),
+        xmp_files_read: xmp_read,
+        collections: groups,
+    }
+}
+
+// =========================================================================
+// Plugin Scanner (Grouped by Company + Cross-referenced with Ableton Colors)
+// =========================================================================
+
+fn collect_plugins_in_dir(
+    dir: &Path,
+    root_dir: &Path,
+    ext: &str,
+    format_label: &str,
+    depth: usize,
+    seen: &mut HashSet<String>,
+    color_map: &HashMap<String, (u8, String, String)>,
+    out: &mut Vec<ScannedPlugin>,
+) {
+    if depth == 0 || !dir.exists() {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let file_name = entry.file_name().to_string_lossy().to_string();
+            let lower = file_name.to_lowercase();
+            if lower.ends_with(ext) {
+                let clean = file_name[..file_name.len() - ext.len()].trim().to_string();
+                let key = clean.to_lowercase();
+                if !clean.is_empty() && seen.insert(key.clone()) {
+                    let vendor = detect_plugin_vendor(&path, root_dir, &clean);
+                    let color_info = color_map.get(&key);
+                    out.push(ScannedPlugin {
+                        name: clean,
+                        vendor,
+                        format: format_label.to_string(),
+                        color_index: color_info.map(|c| c.0),
+                        color_hex: color_info.map(|c| c.1.clone()),
+                        collection_name: color_info.map(|c| c.2.clone()),
+                    });
+                }
+            } else if path.is_dir() {
+                collect_plugins_in_dir(
+                    &path,
+                    root_dir,
+                    ext,
+                    format_label,
+                    depth - 1,
+                    seen,
+                    color_map,
+                    out,
+                );
+            }
+        }
+    }
+}
+
+#[tauri::command]
+fn scan_installed_plugins(state: tauri::State<'_, Arc<Mutex<SharedState>>>) -> Vec<ScannedPlugin> {
+    let custom_lib = state.lock().unwrap().config.ableton_user_library.clone();
+    let report = build_ableton_collections_report(custom_lib.as_deref());
+
+    let mut color_map: HashMap<String, (u8, String, String)> = HashMap::new();
+    for col in &report.collections {
+        for item in &col.items {
+            color_map
+                .entry(item.name.to_lowercase())
+                .or_insert_with(|| (col.color_index, col.hex.clone(), col.name.clone()));
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut results = Vec::new();
+
+    #[cfg(windows)]
+    {
+        let vst3_dirs = [
+            PathBuf::from(r"C:\Program Files\Common Files\VST3"),
+            PathBuf::from(r"C:\Program Files (x86)\Common Files\VST3"),
+        ];
+        for d in &vst3_dirs {
+            collect_plugins_in_dir(d, d, ".vst3", "VST3", 4, &mut seen, &color_map, &mut results);
+        }
+        let vst2_dirs = [
+            PathBuf::from(r"C:\Program Files\VSTPlugins"),
+            PathBuf::from(r"C:\Program Files\Steinberg\VSTPlugins"),
+            PathBuf::from(r"C:\Program Files\Common Files\VST2"),
+        ];
+        for d in &vst2_dirs {
+            collect_plugins_in_dir(d, d, ".dll", "VST2", 3, &mut seen, &color_map, &mut results);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut vst3_dirs = vec![PathBuf::from("/Library/Audio/Plug-Ins/VST3")];
+        let mut au_dirs = vec![PathBuf::from("/Library/Audio/Plug-Ins/Components")];
+        if let Some(home) = dirs::home_dir() {
+            vst3_dirs.push(home.join("Library/Audio/Plug-Ins/VST3"));
+            au_dirs.push(home.join("Library/Audio/Plug-Ins/Components"));
+        }
+        for d in &vst3_dirs {
+            collect_plugins_in_dir(d, d, ".vst3", "VST3", 4, &mut seen, &color_map, &mut results);
+        }
+        for d in &au_dirs {
+            collect_plugins_in_dir(d, d, ".component", "AU", 2, &mut seen, &color_map, &mut results);
+        }
+    }
+
+    results.sort_by(|a, b| {
+        let va = if a.vendor.starts_with("기타") {
+            "zzz".to_string()
+        } else {
+            a.vendor.to_lowercase()
+        };
+        let vb = if b.vendor.starts_with("기타") {
+            "zzz".to_string()
+        } else {
+            b.vendor.to_lowercase()
+        };
+        va.cmp(&vb)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    results
+}
+
+#[tauri::command]
+fn scan_ableton_collections(
+    state: tauri::State<'_, Arc<Mutex<SharedState>>>,
+    custom_path: Option<String>,
+) -> AbletonCollectionsReport {
+    let fallback = state.lock().unwrap().config.ableton_user_library.clone();
+    let effective = custom_path
+        .filter(|s| !s.trim().is_empty())
+        .or(fallback);
+    build_ableton_collections_report(effective.as_deref())
+}
+
+// =========================================================================
+// Tauri Window & Command Handlers
+// =========================================================================
 
 fn open_settings_window(app: &AppHandle) {
     if let Some(rad) = app.get_webview_window("radial") {
@@ -284,82 +1293,6 @@ fn show_radial_at_cursor(app: &AppHandle, x: f64, y: f64) {
         let _ = win.set_focus();
         let _ = app.emit("radial-opened", ());
     }
-}
-
-fn collect_plugins_in_dir(
-    dir: &Path,
-    ext: &str,
-    format_label: &str,
-    depth: usize,
-    seen: &mut HashSet<String>,
-    out: &mut Vec<ScannedPlugin>,
-) {
-    if depth == 0 || !dir.exists() {
-        return;
-    }
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let file_name = entry.file_name().to_string_lossy().to_string();
-            let lower = file_name.to_lowercase();
-            if lower.ends_with(ext) {
-                let clean = file_name[..file_name.len() - ext.len()].trim().to_string();
-                let key = clean.to_lowercase();
-                if !clean.is_empty() && seen.insert(key) {
-                    out.push(ScannedPlugin {
-                        name: clean,
-                        format: format_label.to_string(),
-                    });
-                }
-            } else if path.is_dir() {
-                collect_plugins_in_dir(&path, ext, format_label, depth - 1, seen, out);
-            }
-        }
-    }
-}
-
-#[tauri::command]
-fn scan_installed_plugins() -> Vec<ScannedPlugin> {
-    let mut seen = HashSet::new();
-    let mut results = Vec::new();
-
-    #[cfg(windows)]
-    {
-        let vst3_dirs = [
-            PathBuf::from(r"C:\Program Files\Common Files\VST3"),
-            PathBuf::from(r"C:\Program Files (x86)\Common Files\VST3"),
-        ];
-        for d in &vst3_dirs {
-            collect_plugins_in_dir(d, ".vst3", "VST3", 3, &mut seen, &mut results);
-        }
-        let vst2_dirs = [
-            PathBuf::from(r"C:\Program Files\VSTPlugins"),
-            PathBuf::from(r"C:\Program Files\Steinberg\VSTPlugins"),
-            PathBuf::from(r"C:\Program Files\Common Files\VST2"),
-        ];
-        for d in &vst2_dirs {
-            collect_plugins_in_dir(d, ".dll", "VST2", 2, &mut seen, &mut results);
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let mut vst3_dirs = vec![PathBuf::from("/Library/Audio/Plug-Ins/VST3")];
-        let mut au_dirs = vec![PathBuf::from("/Library/Audio/Plug-Ins/Components")];
-        if let Some(home) = dirs::home_dir() {
-            vst3_dirs.push(home.join("Library/Audio/Plug-Ins/VST3"));
-            au_dirs.push(home.join("Library/Audio/Plug-Ins/Components"));
-        }
-        for d in &vst3_dirs {
-            collect_plugins_in_dir(d, ".vst3", "VST3", 3, &mut seen, &mut results);
-        }
-        for d in &au_dirs {
-            collect_plugins_in_dir(d, ".component", "AU", 2, &mut seen, &mut results);
-        }
-    }
-
-    results.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    results
 }
 
 #[tauri::command]
@@ -431,64 +1364,7 @@ fn load_plugin(
     }
 
     thread::spawn(move || {
-        // Explicitly restore focus to Ableton Live main window (not a floating plugin window)
-        focus_ableton_main_window();
-        thread::sleep(Duration::from_millis(90));
-
-        // Use clipboard paste to avoid Korean IME / typing glitches
-        let mut clipboard_handle = arboard::Clipboard::new().ok();
-        let prev_clipboard = clipboard_handle.as_mut().and_then(|cb| cb.get_text().ok());
-        let pasted_via_clipboard = if let Some(cb) = clipboard_handle.as_mut() {
-            cb.set_text(query.clone()).is_ok()
-        } else {
-            false
-        };
-
-        if let Ok(mut enigo) = Enigo::new(&Settings::default()) {
-            #[cfg(target_os = "macos")]
-            let modifier = Key::Meta;
-            #[cfg(not(target_os = "macos"))]
-            let modifier = Key::Control;
-
-            // Open Ableton Browser Search (Ctrl+F / Cmd+F)
-            let _ = enigo.key(modifier, Direction::Press);
-            let _ = enigo.key(Key::Unicode('f'), Direction::Click);
-            let _ = enigo.key(modifier, Direction::Release);
-
-            thread::sleep(Duration::from_millis(120));
-
-            // Clear existing search & paste query
-            let _ = enigo.key(modifier, Direction::Press);
-            let _ = enigo.key(Key::Unicode('a'), Direction::Click);
-            let _ = enigo.key(modifier, Direction::Release);
-            thread::sleep(Duration::from_millis(25));
-
-            if pasted_via_clipboard {
-                let _ = enigo.key(modifier, Direction::Press);
-                let _ = enigo.key(Key::Unicode('v'), Direction::Click);
-                let _ = enigo.key(modifier, Direction::Release);
-            } else {
-                let _ = enigo.text(&query);
-            }
-
-            // Wait for Ableton browser search results to populate
-            thread::sleep(Duration::from_millis(delay));
-
-            // Select the N-th search result (1 = first result, 2 = second result, etc.)
-            for _ in 0..idx {
-                let _ = enigo.key(Key::DownArrow, Direction::Click);
-                thread::sleep(Duration::from_millis(55));
-            }
-
-            thread::sleep(Duration::from_millis(45));
-            let _ = enigo.key(Key::Return, Direction::Click);
-        }
-
-        // Restore previous clipboard content
-        if let (Some(mut cb), Some(prev)) = (clipboard_handle, prev_clipboard) {
-            thread::sleep(Duration::from_millis(150));
-            let _ = cb.set_text(prev);
-        }
+        trigger_ableton_browser_load(&query, delay, idx);
     });
 }
 
@@ -518,10 +1394,10 @@ pub fn run() {
             open_settings,
             open_config_dir,
             load_plugin,
-            scan_installed_plugins
+            scan_installed_plugins,
+            scan_ableton_collections
         ])
         .on_window_event(|window, event| {
-            // Keep app running in system tray when Settings window is closed
             if window.label() == "settings" {
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
@@ -530,7 +1406,6 @@ pub fn run() {
             }
         })
         .setup(move |app| {
-            // System Tray with explicit BBB icon
             let manage_i =
                 MenuItem::with_id(app, "manage", "플러그인 관리 / 설정", true, None::<&str>)?;
             let folder_i =
@@ -574,12 +1449,10 @@ pub fn run() {
                 })
                 .build(app)?;
 
-            // On first launch (0 plugins registered), open Manager window automatically
             if open_manager_on_start {
                 open_settings_window(app.handle());
             }
 
-            // Global Input Listener Thread
             let app_handle = app.handle().clone();
             thread::spawn(move || {
                 let _ = listen(move |event: Event| {
@@ -608,8 +1481,6 @@ pub fn run() {
                                 let _ = close_ableton_plugin_window_if_focused();
                             }
                         }
-                        // Record middle press without opening immediately so Ableton receives MButtonUp cleanly
-                        // and middle-drag panning still works!
                         EventType::ButtonPress(Button::Middle) => {
                             st.middle_down_pos = Some((st.mouse_x, st.mouse_y));
                             st.middle_down_time = Some(Instant::now());
@@ -622,7 +1493,6 @@ pub fn run() {
                                     let (x, y) = (st.mouse_x, st.mouse_y);
                                     let dist = ((x - dx).powi(2) + (y - dy).powi(2)).sqrt();
                                     let elapsed_ms = t.elapsed().as_millis();
-                                    // Short tap (< 350ms, <= 10px movement) opens/toggles radial menu
                                     if dist <= 10.0 && elapsed_ms <= 350 {
                                         drop(st);
                                         if let Some(win) = app_handle.get_webview_window("radial") {
@@ -634,7 +1504,6 @@ pub fn run() {
                                         if is_ableton_active() {
                                             let handle = app_handle.clone();
                                             thread::spawn(move || {
-                                                // Let Ableton finish processing WM_MBUTTONUP so pan mode ends cleanly
                                                 thread::sleep(Duration::from_millis(30));
                                                 show_radial_at_cursor(&handle, x, y);
                                             });
