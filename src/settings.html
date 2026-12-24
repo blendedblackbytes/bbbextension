@@ -7,214 +7,84 @@
   <link rel="stylesheet" href="settings.css" />
 </head>
 <body>
-  <header class="topbar">
+  <header class="head">
     <div class="brand">
-      <div class="brand-badge">
-        <img src="assets/bbb-logo.svg" alt="BBB" />
-      </div>
-      <div>
-        <h1>BBB Extension</h1>
-        <p class="subtitle">Ableton Live Radial Menu & Bridge Utility v0.5.2</p>
-      </div>
+      <div class="logo-box"><img src="assets/bbb-logo.svg" alt="BBB" /></div>
+      <span class="title">BBB Extension</span>
+      <span class="ver">0.6.0</span>
     </div>
-    <div class="topbar-actions">
-      <button id="bridge-status-pill" class="bridge-pill disconnected" title="클릭해서 Ableton 브릿지 설정 열기">
-        <span class="status-dot"></span>
-        <span id="bridge-status-text">브릿지 확인 중...</span>
-      </button>
-      <span id="slot-counter" class="pill">0 / 12</span>
-      <button id="btn-open-folder" class="btn-ghost" title="config.json 파일 공유용 폴더 열기">설정 폴더</button>
-    </div>
+    <button id="btn-layout" class="btn-solid">배치 모드</button>
   </header>
 
-  <main class="layout">
-    <!-- Left Column: Live Interactive Radial Wheel + Slot Editor / Manual Add -->
-    <section class="panel left-panel">
-      <div class="panel-header">
-        <h2>원형 메뉴 배치 프리뷰</h2>
-        <div class="header-actions">
-          <span class="hint">클릭: 편집 · 드래그: 위치 교체</span>
-          <button id="btn-mode-add" class="btn-mini-outline">+ 직접 추가</button>
-        </div>
+  <main class="list">
+    <!-- Bridge -->
+    <div class="card">
+      <div class="row">
+        <span class="label">Ableton Bridge</span>
+        <span id="bridge-badge" class="status-pill"><i class="sdot"></i><span id="bridge-txt">확인 중</span></span>
       </div>
-
-      <div class="preview-stage">
-        <div class="preview-wheel-wrap">
-          <svg id="preview-svg" viewBox="0 0 360 360"></svg>
-          <div id="preview-hub" title="클릭: 새 항목 직접 추가 모드">
-            <img id="preview-hub-logo" src="assets/bbb-logo.svg" alt="BBB" />
-            <span id="preview-hub-title"></span>
-            <span id="preview-hub-clock"></span>
-          </div>
-        </div>
+      <div class="btn-row">
+        <button id="btn-install" class="btn-solid grow">설치</button>
+        <button id="btn-check" class="btn-ghost">확인</button>
+        <button id="btn-cache" class="btn-ghost">캐시</button>
       </div>
+      <div id="bridge-hint" class="mini-code" style="display:none;">Preferences → Link, Tempo &amp; MIDI → Control Surface → <code>BBB_Bridge</code></div>
+    </div>
 
-      <!-- Slot Editor / Manual Add Card -->
-      <div class="editor-card">
-        <div class="editor-header">
-          <div class="editor-title-wrap">
-            <span id="editor-badge" class="editor-badge">직접 추가</span>
-            <span id="editor-clock-hint" class="hint"></span>
-          </div>
-          <div id="edit-only-controls" class="edit-controls" style="display:none;">
-            <button type="button" id="btn-test-slot" class="icon-pill-btn accent" title="Ableton 현재 선택 트랙에 즉시 로드 테스트">테스트 로드</button>
-            <button type="button" id="btn-del-slot" class="icon-pill-btn danger" title="이 슬롯 삭제">삭제</button>
-          </div>
-        </div>
-
-        <form id="slot-form" class="slot-form">
-          <div class="form-row">
-            <div class="field grow">
-              <label for="input-label">표시 이름 (원형 메뉴에 표시)</label>
-              <input id="input-label" type="text" placeholder="예: Pro-Q 4, Oxford Inflator" />
-            </div>
-            <div class="field grow">
-              <label for="input-query">Ableton 브라우저 이름 *</label>
-              <input id="input-query" type="text" placeholder="예: Oxford Inflator, Serum 2" required />
-            </div>
-            <div class="field small">
-              <label for="input-index" title="동일 이름 결과가 여러 개일 때 선택할 순번">순번</label>
-              <select id="input-index">
-                <option value="1">#1</option>
-                <option value="2">#2</option>
-                <option value="3">#3</option>
-                <option value="4">#4</option>
-                <option value="5">#5</option>
-              </select>
-            </div>
-          </div>
-
-          <div class="form-row align-center">
-            <div id="color-picker" class="color-picker"></div>
-            <div class="form-submit-group">
-              <button type="submit" id="btn-form-submit" class="btn-primary">+ 메뉴에 추가</button>
-            </div>
-          </div>
-        </form>
+    <!-- Trigger & Flick -->
+    <div class="card">
+      <div class="row">
+        <span class="label">호출</span>
+        <select id="pref-trigger" class="ctrl">
+          <option value="middle_click">휠 클릭</option>
+          <option value="alt_right_click">Alt + 우클릭</option>
+        </select>
       </div>
-    </section>
-
-    <!-- Right Column: Company Scan (Ableton DB) / Ableton Color Tags / Bridge & Preferences -->
-    <section class="panel right-panel">
-      <div class="tabs">
-        <button class="tab active" data-tab="scan">회사별 스캔</button>
-        <button class="tab" data-tab="colors">컬러 태그</button>
-        <button class="tab" data-tab="prefs">브릿지 · 설정</button>
+      <div class="row">
+        <span class="label">방향 제스처 선택</span>
+        <label class="switch">
+          <input id="pref-flick" type="checkbox" />
+          <span class="slider"></span>
+        </label>
       </div>
+    </div>
 
-      <!-- Tab 1: Company-grouped Plugin Scanner (Ableton DB) -->
-      <div id="tab-scan" class="tab-body active">
-        <div class="scan-bar">
-          <input id="scan-filter" type="text" placeholder="회사명 또는 플러그인 검색..." />
-          <button id="btn-scan" class="btn-secondary">새로고침</button>
-        </div>
-
-        <div class="section-mini-title">Ableton 기본 디바이스</div>
-        <div id="stock-chips" class="chip-grid"></div>
-
-        <div class="section-mini-title row-between" style="margin-top:11px;">
-          <span>플러그인 목록 <span id="scan-count" class="muted"></span></span>
-          <button id="btn-toggle-vendors" class="link-btn" style="display:none;">모두 펼치기</button>
-        </div>
-        <div id="scanned-list" class="scanned-list">
-          <div class="empty-msg">Ableton 플러그인 DB를 불러오는 중...</div>
-        </div>
+    <!-- Esc Plugin Closing -->
+    <div class="card">
+      <div class="row">
+        <span class="label">Esc 역순 닫기</span>
+        <label class="switch">
+          <input id="pref-esc" type="checkbox" />
+          <span class="slider"></span>
+        </label>
       </div>
-
-      <!-- Tab 2: Ableton Collections (7-Color Tags) -->
-      <div id="tab-colors" class="tab-body">
-        <div class="scan-bar">
-          <input id="color-filter" type="text" placeholder="컬러 태그 내 검색 (이름·회사)..." />
-          <button id="btn-load-colors" class="btn-secondary">새로고침</button>
-        </div>
-        <div id="color-chips" class="color-tag-bar"></div>
-        <div id="color-meta" class="color-meta"></div>
-        <div id="color-items-list" class="scanned-list">
-          <div class="empty-msg">Ableton 컬러 태그를 불러오는 중...</div>
-        </div>
+      <div class="row">
+        <span class="label">전부 닫기</span>
+        <select id="pref-close-all" class="ctrl">
+          <option value="shift_esc">Shift + Esc</option>
+          <option value="hold_esc">Esc 길게</option>
+          <option value="disabled">끄기</option>
+        </select>
       </div>
+    </div>
 
-      <!-- Tab 3: Bridge & Preferences -->
-      <div id="tab-prefs" class="tab-body scroll-y">
-        <div class="pref-item bridge-card">
-          <div class="row-between">
-            <label>Ableton 내부 브릿지 (BBB_Bridge)</label>
-            <span id="bridge-detail-badge" class="badge-state">확인 중</span>
-          </div>
-          <p id="bridge-detail-desc" class="pref-desc">
-            검색창을 열거나 타이핑하지 않고 Ableton 내부 API(<code>browser.load_item</code>)로 플러그인·프리셋을 즉시 로드합니다.
-          </p>
-          <div class="bridge-actions">
-            <button type="button" id="btn-install-bridge" class="btn-primary">브릿지 설치 / 업데이트</button>
-            <button type="button" id="btn-check-bridge" class="btn-secondary">연결 확인</button>
-            <button type="button" id="btn-refresh-bridge" class="btn-secondary" title="새 플러그인 설치 후 브릿지 캐시 갱신">캐시 갱신</button>
-          </div>
-          <ol class="bridge-steps">
-            <li>위 <b>브릿지 설치 / 업데이트</b> 클릭 (User Library\Remote Scripts에 자동 설치)</li>
-            <li>Ableton Live 재실행 → <b>환경설정 → Link, Tempo &amp; MIDI</b></li>
-            <li><b>Control Surface</b>에서 <code>BBB_Bridge</code> 선택 (Input / Output은 None)</li>
-          </ol>
-        </div>
-
-        <div class="pref-item">
-          <label for="pref-loadmode">플러그인 로드 방식</label>
-          <select id="pref-loadmode">
-            <option value="bridge">Ableton 브릿지 직접 로드 (권장 · 즉시 로드)</option>
-            <option value="macro">키보드 직접 입력 검색 (브릿지 미사용)</option>
-          </select>
-          <label class="checkbox-row" style="margin-top:4px;">
-            <input id="pref-fallback" type="checkbox" />
-            <span>브릿지 미연결 또는 미매칭 시 키보드 검색으로 자동 대체</span>
-          </label>
-        </div>
-
-        <div class="pref-item">
-          <label for="pref-trigger">원형 메뉴 호출 트리거</label>
-          <select id="pref-trigger">
-            <option value="middle_click">마우스 휠 짧게 클릭 (드래그 패닝 유지)</option>
-            <option value="alt_right_click">Alt / Option + 우클릭</option>
-          </select>
-          <p class="pref-desc">휠 버튼을 길게 누르고 드래그하면 Ableton 어레인지먼트 패닝이 그대로 작동합니다.</p>
-        </div>
-
-        <div class="pref-item">
-          <label class="checkbox-row">
-            <input id="pref-esc" type="checkbox" />
-            <span><code>Esc</code> 키로 플러그인 창 역순(MRU) 닫기</span>
-          </label>
-          <p class="pref-desc">연 순서의 반대로 하나씩 닫으며, 중간에 다른 플러그인 창을 클릭하면 그 창부터 닫힙니다. Ableton 메인 창에 포커스가 있어도 작동합니다.</p>
-          <label for="pref-close-all" style="margin-top:4px;">열린 플러그인 창 전부 닫기</label>
-          <select id="pref-close-all">
-            <option value="shift_esc">Shift + Esc (권장 · 충돌 없음)</option>
-            <option value="hold_esc">Esc 길게 누르기 (0.4초)</option>
-            <option value="disabled">사용 안 함</option>
-          </select>
-        </div>
-
-        <div class="pref-item">
-          <div class="range-head">
-            <label for="pref-delay">키보드 대체 모드 검색 대기 시간</label>
-            <span id="pref-delay-val" class="mono">350ms</span>
-          </div>
-          <input id="pref-delay" type="range" min="150" max="800" step="25" value="350" />
-        </div>
-
-        <div class="pref-item">
-          <label for="pref-userlib">Ableton User Library 경로 (선택)</label>
-          <div class="scan-bar" style="margin-bottom:0;">
-            <input id="pref-userlib" type="text" placeholder="비우면 기본 경로 자동 탐색" />
-            <button id="btn-save-userlib" class="btn-secondary">저장</button>
-          </div>
-        </div>
+    <!-- User Library -->
+    <div class="card">
+      <div class="row">
+        <span class="label">User Library</span>
       </div>
-    </section>
+      <div class="btn-row">
+        <input id="pref-userlib" class="input grow" type="text" placeholder="자동 감지" />
+        <button id="btn-save-lib" class="btn-ghost">저장</button>
+      </div>
+    </div>
   </main>
 
-  <div id="drag-ghost" class="drag-ghost" aria-hidden="true">
-    <span id="drag-ghost-dot" class="item-dot"></span>
-    <span id="drag-ghost-label"></span>
-  </div>
-  <div id="toast" class="toast"></div>
+  <footer class="foot">
+    <button id="btn-folder" class="link-btn">설정 폴더</button>
+    <span id="toast" class="toast"></span>
+  </footer>
+
   <script src="settings.js"></script>
 </body>
 </html>

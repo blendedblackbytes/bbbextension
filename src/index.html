@@ -3,18 +3,56 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>BBB Extension Radial</title>
+  <title>BBB Extension</title>
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-  <div id="radial-container">
-    <svg id="radial-svg" viewBox="0 0 440 440"></svg>
-    <div id="center-hub" title="클릭: 닫기 / 우클릭: 플러그인 관리">
+  <div id="stage">
+    <!-- Top minimal bar (visible only in Layout Mode) -->
+    <div id="layout-bar" class="layout-bar">
+      <button id="btn-add" class="bar-btn primary">+</button>
+      <span id="count-pill" class="bar-count">0 / 12</span>
+      <button id="btn-prefs" class="bar-btn" title="설정">⚙</button>
+      <button id="btn-done" class="bar-btn done">완료</button>
+    </div>
+
+    <!-- Radial SVG (540x580 canvas, wheel centered at 270, 232) -->
+    <svg id="radial-svg" viewBox="0 0 540 580"></svg>
+
+    <!-- Center Hub -->
+    <div id="center-hub">
       <img id="hub-logo" src="assets/bbb-logo.svg" alt="BBB" />
       <span id="hub-label"></span>
       <span id="hub-sub"></span>
+      <button id="hub-edit-btn" title="배치 모드">✎</button>
     </div>
-    <button id="manage-pill" title="플러그인 등록 / 편집">+ 관리</button>
+
+    <!-- Bottom dock (Layout Mode only): 1-line Spotlight Search OR Inline Slot Micro-Editor -->
+    <div id="bottom-dock" class="bottom-dock">
+      <!-- 1-Line Search Panel -->
+      <div id="search-panel" class="dock-panel">
+        <div class="search-row">
+          <input id="search-input" type="text" placeholder="검색..." autocomplete="off" spellcheck="false" />
+          <div id="color-dots" class="color-dots"></div>
+        </div>
+        <div id="search-results" class="search-results"></div>
+      </div>
+
+      <!-- Inline Selected Slot Micro-Bar -->
+      <div id="edit-panel" class="dock-panel">
+        <div class="edit-row">
+          <input id="edit-label" type="text" placeholder="이름" autocomplete="off" spellcheck="false" />
+          <div id="edit-colors" class="color-dots"></div>
+          <button id="btn-slot-del" class="del-btn" title="삭제">×</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Drag ghost pill -->
+    <div id="drag-ghost" class="drag-ghost">
+      <span id="drag-ghost-dot" class="dot"></span>
+      <span id="drag-ghost-label"></span>
+    </div>
   </div>
   <script src="main.js"></script>
 </body>

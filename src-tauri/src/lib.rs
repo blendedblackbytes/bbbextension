@@ -2,21 +2,24 @@ use rdev::{listen, Button, Event, EventType, Key as RdevKey};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::fs;
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{
     image::Image,
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, WindowEvent,
+    AppHandle, DragDropEvent, Emitter, Manager, WindowEvent,
 };
 
 pub const MAX_ITEMS: usize = 12;
+const RADIAL_CENTER_X: f64 = 270.0;
+const RADIAL_CENTER_Y: f64 = 232.0;
+
 const BRIDGE_ADDR: &str = "127.0.0.1:41955";
 const BRIDGE_SCRIPT_PY: &str = include_str!("../bridge/BBB_Bridge/__init__.py");
 
@@ -30,22 +33,72 @@ const ABLETON_COLOR_HEX: [&str; 7] = [
     "#94a3b8", // 6 Grey (XMP 7)
 ];
 
-const ABLETON_COLOR_DEFAULT_NAMES: [&str; 7] = [
-    "Red", "Orange", "Yellow", "Green", "Blue", "Purple", "Grey",
+const STOCK_DEVICES: &[(&str, &str)] = &[
+    ("Utility", "Audio Effect"),
+    ("EQ Eight", "Audio Effect"),
+    ("EQ Three", "Audio Effect"),
+    ("Compressor", "Audio Effect"),
+    ("Glue Compressor", "Audio Effect"),
+    ("Multiband Dynamics", "Audio Effect"),
+    ("Limiter", "Audio Effect"),
+    ("Gate", "Audio Effect"),
+    ("Auto Filter", "Audio Effect"),
+    ("Auto Pan", "Audio Effect"),
+    ("Saturator", "Audio Effect"),
+    ("Overdrive", "Audio Effect"),
+    ("Roar", "Audio Effect"),
+    ("Pedal", "Audio Effect"),
+    ("Drum Buss", "Audio Effect"),
+    ("Erosion", "Audio Effect"),
+    ("Redux", "Audio Effect"),
+    ("Vinyl Distortion", "Audio Effect"),
+    ("Reverb", "Audio Effect"),
+    ("Hybrid Reverb", "Audio Effect"),
+    ("Delay", "Audio Effect"),
+    ("Echo", "Audio Effect"),
+    ("Grain Delay", "Audio Effect"),
+    ("Chorus-Ensemble", "Audio Effect"),
+    ("Phaser-Flanger", "Audio Effect"),
+    ("Shifter", "Audio Effect"),
+    ("Resonators", "Audio Effect"),
+    ("Corpus", "Audio Effect"),
+    ("Spectral Resonator", "Audio Effect"),
+    ("Spectral Time", "Audio Effect"),
+    ("Vocoder", "Audio Effect"),
+    ("Tuner", "Audio Effect"),
+    ("Spectrum", "Audio Effect"),
+    ("Audio Effect Rack", "Rack"),
+    ("Instrument Rack", "Rack"),
+    ("Drum Rack", "Rack"),
+    ("MIDI Effect Rack", "Rack"),
+    ("Simpler", "Instrument"),
+    ("Sampler", "Instrument"),
+    ("Wavetable", "Instrument"),
+    ("Operator", "Instrument"),
+    ("Analog", "Instrument"),
+    ("Drift", "Instrument"),
+    ("Meld", "Instrument"),
+    ("Collision", "Instrument"),
+    ("Electric", "Instrument"),
+    ("Tension", "Instrument"),
+    ("Arpeggiator", "MIDI Effect"),
+    ("Chord", "MIDI Effect"),
+    ("Note Length", "MIDI Effect"),
+    ("Pitch", "MIDI Effect"),
+    ("Random", "MIDI Effect"),
+    ("Scale", "MIDI Effect"),
+    ("Velocity", "MIDI Effect"),
 ];
 
 fn default_result_index() -> u32 {
     1
 }
-
 fn default_load_mode() -> String {
     "bridge".to_string()
 }
-
 fn default_true() -> bool {
     true
 }
-
 fn default_close_all_shortcut() -> String {
     "shift_esc".to_string()
 }
@@ -61,11 +114,15 @@ pub struct PluginItem {
     pub dev_id: Option<String>,
     #[serde(default)]
     pub vendor: Option<String>,
+    #[serde(default)]
+    pub uri: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub trigger: String, // "middle_click" | "alt_right_click"
+    #[serde(default = "default_true")]
+    pub flick_select: bool,
     pub esc_closes_plugin: bool,
     #[serde(default = "default_close_all_shortcut")]
     pub close_all_shortcut: String, // "shift_esc" | "hold_esc" | "disabled"
@@ -83,6 +140,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             trigger: "middle_click".to_string(),
+            flick_select: true,
             esc_closes_plugin: true,
             close_all_shortcut: "shift_esc".to_string(),
             search_delay_ms: 350,
@@ -105,10 +163,16 @@ pub struct BridgeStatus {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct LoadOutcome {
-    pub ok: bool,
-    pub method: String, // "bridge" | "macro" | "none"
-    pub message: String,
+pub struct CatalogItem {
+    pub name: String,
+    pub search_query: String,
+    pub sub: String,
+    pub kind: String,
+    pub vendor: Option<String>,
+    pub dev_id: Option<String>,
+    pub uri: Option<String>,
+    pub color_index: Option<u8>,
+    pub color_hex: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -120,62 +184,103 @@ struct DbPluginRecord {
     enabled: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct ScannedPlugin {
-    pub name: String,
-    pub vendor: String,
-    pub format: String,
-    pub dev_id: Option<String>,
-    pub color_index: Option<u8>,
-    pub color_hex: Option<String>,
-    pub collection_name: Option<String>,
-    pub source: String, // "ableton_db" | "filesystem"
+// =========================================================================
+// Lock-Free Hook Atomics + Isolated Config & MRU States (Zero Deadlocks!)
+// =========================================================================
+
+struct HookAtomics {
+    epoch: Instant,
+    mouse_x: AtomicI64,
+    mouse_y: AtomicI64,
+    alt_pressed: AtomicBool,
+    shift_pressed: AtomicBool,
+    esc_is_down: AtomicBool,
+    esc_press_seq: AtomicU64,
+    esc_hold_fired: AtomicBool,
+    editing_mode: AtomicBool,
+    radial_visible: AtomicBool,
+    settings_visible: AtomicBool,
+    // Config mirrors for lock-free reads inside OS hook
+    trigger_mode: AtomicU8, // 0 = middle_click, 1 = alt_right_click
+    esc_closes_plugin: AtomicBool,
+    close_all_mode: AtomicU8, // 0 = shift_esc, 1 = hold_esc, 2 = disabled
+    // Click gesture tracking
+    mid_down_active: AtomicBool,
+    mid_down_x: AtomicI64,
+    mid_down_y: AtomicI64,
+    mid_down_ms: AtomicU64,
+    right_down_active: AtomicBool,
+    right_down_x: AtomicI64,
+    right_down_y: AtomicI64,
+    right_down_ms: AtomicU64,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct AbletonTaggedItem {
-    pub name: String,
-    pub search_query: String,
-    pub vendor: Option<String>,
-    pub dev_id: Option<String>,
-    pub kind: String,
-    pub color_index: u8,
-    pub color_hex: String,
+impl HookAtomics {
+    fn new(cfg: &AppConfig) -> Self {
+        let s = Self {
+            epoch: Instant::now(),
+            mouse_x: AtomicI64::new(500),
+            mouse_y: AtomicI64::new(500),
+            alt_pressed: AtomicBool::new(false),
+            shift_pressed: AtomicBool::new(false),
+            esc_is_down: AtomicBool::new(false),
+            esc_press_seq: AtomicU64::new(0),
+            esc_hold_fired: AtomicBool::new(false),
+            editing_mode: AtomicBool::new(false),
+            radial_visible: AtomicBool::new(false),
+            settings_visible: AtomicBool::new(false),
+            trigger_mode: AtomicU8::new(0),
+            esc_closes_plugin: AtomicBool::new(true),
+            close_all_mode: AtomicU8::new(0),
+            mid_down_active: AtomicBool::new(false),
+            mid_down_x: AtomicI64::new(0),
+            mid_down_y: AtomicI64::new(0),
+            mid_down_ms: AtomicU64::new(0),
+            right_down_active: AtomicBool::new(false),
+            right_down_x: AtomicI64::new(0),
+            right_down_y: AtomicI64::new(0),
+            right_down_ms: AtomicU64::new(0),
+        };
+        s.sync_from_config(cfg);
+        s
+    }
+
+    fn sync_from_config(&self, cfg: &AppConfig) {
+        let tm = if cfg.trigger == "alt_right_click" { 1 } else { 0 };
+        self.trigger_mode.store(tm, Ordering::Relaxed);
+        self.esc_closes_plugin
+            .store(cfg.esc_closes_plugin, Ordering::Relaxed);
+        let cam = match cfg.close_all_shortcut.as_str() {
+            "hold_esc" => 1,
+            "disabled" => 2,
+            _ => 0,
+        };
+        self.close_all_mode.store(cam, Ordering::Relaxed);
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct AbletonCollectionGroup {
-    pub color_index: u8,
-    pub name: String,
-    pub hex: String,
-    pub items: Vec<AbletonTaggedItem>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct AbletonCollectionsReport {
-    pub user_library_path: Option<String>,
-    pub plugins_db_path: Option<String>,
-    pub plugins_db_count: usize,
-    pub xmp_files_read: usize,
-    pub collections: Vec<AbletonCollectionGroup>,
-}
-
-struct SharedState {
-    config: AppConfig,
-    mouse_x: f64,
-    mouse_y: f64,
-    alt_pressed: bool,
-    shift_pressed: bool,
-    esc_is_down: bool,
-    esc_press_seq: u64,
-    esc_hold_fired: bool,
-    plugin_mru_stack: Vec<usize>,
-    recently_closed_hwnds: HashMap<usize, Instant>,
+#[derive(Default)]
+struct MruState {
+    stack: Vec<usize>,
+    recently_closed: HashMap<usize, Instant>,
     last_close_action: Option<Instant>,
-    middle_down_pos: Option<(f64, f64)>,
-    middle_down_time: Option<Instant>,
-    right_down_pos: Option<(f64, f64)>,
-    right_down_time: Option<Instant>,
+}
+
+struct AppState {
+    config: Mutex<AppConfig>,
+    catalog_cache: Mutex<Option<(Instant, Vec<CatalogItem>)>>,
+    atomics: Arc<HookAtomics>,
+    mru: Arc<Mutex<MruState>>,
+}
+
+enum HookAction {
+    ToggleRadial { x: f64, y: f64 },
+    EscPressed { shift: bool, seq: u64 },
+    EscReleased { hold_fired: bool },
 }
 
 fn config_dir_path() -> PathBuf {
@@ -197,31 +302,36 @@ fn save_config_to_disk(cfg: &AppConfig) -> Result<(), String> {
     fs::write(&path, json).map_err(|e| e.to_string())
 }
 
-fn load_or_create_config() -> AppConfig {
+fn normalize_config(cfg: &mut AppConfig) {
+    cfg.items.truncate(MAX_ITEMS);
+    for item in &mut cfg.items {
+        if item.result_index == 0 {
+            item.result_index = 1;
+        }
+    }
+    if cfg.load_mode != "bridge" && cfg.load_mode != "macro" {
+        cfg.load_mode = "bridge".to_string();
+    }
+    if cfg.close_all_shortcut != "shift_esc"
+        && cfg.close_all_shortcut != "hold_esc"
+        && cfg.close_all_shortcut != "disabled"
+    {
+        cfg.close_all_shortcut = "shift_esc".to_string();
+    }
+    cfg.search_delay_ms = cfg.search_delay_ms.clamp(120, 1000);
+}
+
+fn load_or_create_config() -> (AppConfig, bool) {
     let path = config_path();
     if let Ok(content) = fs::read_to_string(&path) {
         if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&content) {
-            cfg.items.truncate(MAX_ITEMS);
-            for item in &mut cfg.items {
-                if item.result_index == 0 {
-                    item.result_index = 1;
-                }
-            }
-            if cfg.load_mode != "bridge" && cfg.load_mode != "macro" {
-                cfg.load_mode = "bridge".to_string();
-            }
-            if cfg.close_all_shortcut != "shift_esc"
-                && cfg.close_all_shortcut != "hold_esc"
-                && cfg.close_all_shortcut != "disabled"
-            {
-                cfg.close_all_shortcut = "shift_esc".to_string();
-            }
-            return cfg;
+            normalize_config(&mut cfg);
+            return (cfg, false);
         }
     }
     let default_cfg = AppConfig::default();
     let _ = save_config_to_disk(&default_cfg);
-    default_cfg
+    (default_cfg, true)
 }
 
 // =========================================================================
@@ -268,7 +378,7 @@ fn compute_bridge_status(custom_user_library: Option<&str>) -> BridgeStatus {
     };
 
     let ping_payload = serde_json::json!({ "cmd": "ping" });
-    match bridge_udp_request(&ping_payload, 220) {
+    match bridge_udp_request(&ping_payload, 260) {
         Ok(resp) if resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) => BridgeStatus {
             installed,
             up_to_date,
@@ -299,14 +409,16 @@ fn execute_plugin_load(
     label: Option<&str>,
     dev_id: Option<&str>,
     vendor: Option<&str>,
+    uri: Option<&str>,
     result_index: u32,
     load_mode: &str,
     fallback_to_macro: bool,
     delay_ms: u64,
-) -> LoadOutcome {
+) {
     if load_mode == "bridge" {
         let payload = serde_json::json!({
             "cmd": "load",
+            "uri": uri.unwrap_or(""),
             "query": query,
             "label": label.unwrap_or(query),
             "dev_id": dev_id.unwrap_or(""),
@@ -314,59 +426,26 @@ fn execute_plugin_load(
             "result_index": result_index,
         });
 
-        match bridge_udp_request(&payload, 1500) {
-            Ok(resp) => {
-                if resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-                    let loaded = resp
-                        .get("loaded")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(query);
-                    let elapsed = resp
-                        .get("elapsed_ms")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    focus_ableton_main_window();
-                    return LoadOutcome {
-                        ok: true,
-                        method: "bridge".to_string(),
-                        message: format!("브릿지 로드 완료: {} ({}ms)", loaded, elapsed),
-                    };
-                }
-                let err_code = resp
-                    .get("error")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown");
-                if !fallback_to_macro {
-                    return LoadOutcome {
-                        ok: false,
-                        method: "bridge".to_string(),
-                        message: format!("브릿지에서 항목을 찾지 못했습니다 ({})", err_code),
-                    };
-                }
+        match bridge_udp_request(&payload, 1400) {
+            Ok(resp) if resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) => {
+                focus_ableton_main_window();
+                return;
             }
-            Err(_) => {
+            _ => {
                 if !fallback_to_macro {
-                    return LoadOutcome {
-                        ok: false,
-                        method: "none".to_string(),
-                        message: "Ableton 브릿지가 연결되어 있지 않습니다.".to_string(),
-                    };
+                    return;
                 }
             }
         }
     }
 
-    // Fallback or explicit macro mode (direct OS keyboard input, zero clipboard)
-    trigger_ableton_browser_load(query, delay_ms, result_index);
-    LoadOutcome {
-        ok: true,
-        method: "macro".to_string(),
-        message: format!("키보드 검색으로 로드 시도: {}", query),
+    if !query.is_empty() {
+        trigger_ableton_browser_load(query, delay_ms, result_index);
     }
 }
 
 // =========================================================================
-// OS-Specific Window Detection & Direct Keyboard Input (Zero Clipboard!)
+// OS-Specific Window Detection, MRU Stack & Fallback Keyboard Input
 // =========================================================================
 
 #[cfg(windows)]
@@ -488,17 +567,13 @@ fn is_ableton_plugin_hwnd(hwnd: windows_sys::Win32::Foundation::HWND, ableton_pi
         let title = String::from_utf16_lossy(&title_buf[..tlen as usize]);
         let title_trimmed = title.trim();
 
-        // Never treat Ableton Live main / 2nd window or standard Win32 dialogs as plugins
         if title_trimmed.contains("Ableton Live") || class_name == "#32770" {
             return false;
         }
-
-        // Ableton's native VST2/VST3 host window class (e.g. AbletonVstPlugClass)
         if class_name.contains("Vst") {
             return true;
         }
 
-        // Other floating plugin windows inside Ableton's own process (e.g. custom bridged/M4L)
         if ableton_pid != 0 {
             let mut pid: u32 = 0;
             GetWindowThreadProcessId(hwnd, &mut pid);
@@ -541,7 +616,6 @@ fn enumerate_ableton_plugin_hwnds() -> (Vec<usize>, Option<usize>) {
         IsWindowVisible, GW_OWNER,
     };
 
-    // 1. Find Ableton Live main PID
     unsafe extern "system" fn find_pid_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if IsWindowVisible(hwnd) == 0 {
             return 1;
@@ -591,7 +665,6 @@ fn enumerate_ableton_plugin_hwnds() -> (Vec<usize>, Option<usize>) {
             if ctx.hwnds.contains(&fg_id) {
                 Some(fg_id)
             } else {
-                // If user clicked a plugin's owned sub-popup, map back to its owner plugin HWND
                 let owner = GetWindow(fg, GW_OWNER);
                 let owner_id = owner as usize;
                 if !owner.is_null() && ctx.hwnds.contains(&owner_id) {
@@ -609,42 +682,40 @@ fn enumerate_ableton_plugin_hwnds() -> (Vec<usize>, Option<usize>) {
 }
 
 #[cfg(windows)]
-fn sync_plugin_mru_stack(st: &mut SharedState, allow_focus_promote: bool) {
+fn apply_mru_snapshot(
+    mru: &mut MruState,
+    open_z_order: &[usize],
+    fg_plugin: Option<usize>,
+    allow_focus_promote: bool,
+) {
     let now = Instant::now();
-    st.recently_closed_hwnds
+    mru.recently_closed
         .retain(|_, closed_at| now.duration_since(*closed_at) < Duration::from_millis(750));
 
-    let (open_z_order, fg_plugin) = enumerate_ableton_plugin_hwnds();
     let open_set: HashSet<usize> = open_z_order
         .iter()
         .copied()
-        .filter(|id| !st.recently_closed_hwnds.contains_key(id))
+        .filter(|id| !mru.recently_closed.contains_key(id))
         .collect();
 
-    // 1. Remove windows that were closed manually
-    st.plugin_mru_stack.retain(|id| open_set.contains(id));
+    mru.stack.retain(|id| open_set.contains(id));
 
-    // 2. Append newly opened plugin windows (reverse Z-order so topmost ends up at the back)
     for &id in open_z_order.iter().rev() {
-        if open_set.contains(&id) && !st.plugin_mru_stack.contains(&id) {
-            st.plugin_mru_stack.push(id);
+        if open_set.contains(&id) && !mru.stack.contains(&id) {
+            mru.stack.push(id);
         }
     }
 
-    // 3. Promote currently focused plugin window to top of MRU stack
-    // Skip promotion for 180ms right after an Esc close so OS auto-focus bounce doesn't disturb MRU order
-    let in_post_close_grace = st
+    let in_post_close_grace = mru
         .last_close_action
         .map(|t| now.duration_since(t) < Duration::from_millis(180))
         .unwrap_or(false);
 
     if allow_focus_promote && !in_post_close_grace {
         if let Some(fg_id) = fg_plugin {
-            if open_set.contains(&fg_id) {
-                if st.plugin_mru_stack.last().copied() != Some(fg_id) {
-                    st.plugin_mru_stack.retain(|&id| id != fg_id);
-                    st.plugin_mru_stack.push(fg_id);
-                }
+            if open_set.contains(&fg_id) && mru.stack.last().copied() != Some(fg_id) {
+                mru.stack.retain(|&id| id != fg_id);
+                mru.stack.push(fg_id);
             }
         }
     }
@@ -663,17 +734,19 @@ fn post_close_hwnd(hwnd_id: usize) {
 }
 
 #[cfg(windows)]
-fn close_top_plugin_window_mru(shared: &Arc<Mutex<SharedState>>) -> bool {
+fn close_top_plugin_window_mru(mru_lock: &Arc<Mutex<MruState>>) -> bool {
     if !is_ableton_active() || is_ableton_modal_dialog_focused() {
         return false;
     }
+    // Enumerate Win32 windows OUTSIDE any mutex lock!
+    let (open_z, fg) = enumerate_ableton_plugin_hwnds();
     let target = {
-        let mut st = shared.lock().unwrap();
-        sync_plugin_mru_stack(&mut st, true);
-        if let Some(id) = st.plugin_mru_stack.pop() {
+        let mut mru = mru_lock.lock().unwrap();
+        apply_mru_snapshot(&mut mru, &open_z, fg, true);
+        if let Some(id) = mru.stack.pop() {
             let now = Instant::now();
-            st.recently_closed_hwnds.insert(id, now);
-            st.last_close_action = Some(now);
+            mru.recently_closed.insert(id, now);
+            mru.last_close_action = Some(now);
             Some(id)
         } else {
             None
@@ -687,20 +760,21 @@ fn close_top_plugin_window_mru(shared: &Arc<Mutex<SharedState>>) -> bool {
 }
 
 #[cfg(windows)]
-fn close_all_plugin_windows(shared: &Arc<Mutex<SharedState>>) -> usize {
+fn close_all_plugin_windows(mru_lock: &Arc<Mutex<MruState>>) -> usize {
     if !is_ableton_active() || is_ableton_modal_dialog_focused() {
         return 0;
     }
+    let (open_z, fg) = enumerate_ableton_plugin_hwnds();
     let targets: Vec<usize> = {
-        let mut st = shared.lock().unwrap();
-        sync_plugin_mru_stack(&mut st, false);
-        let list: Vec<usize> = st.plugin_mru_stack.drain(..).rev().collect();
+        let mut mru = mru_lock.lock().unwrap();
+        apply_mru_snapshot(&mut mru, &open_z, fg, false);
+        let list: Vec<usize> = mru.stack.drain(..).rev().collect();
         let now = Instant::now();
         for &id in &list {
-            st.recently_closed_hwnds.insert(id, now);
+            mru.recently_closed.insert(id, now);
         }
         if !list.is_empty() {
-            st.last_close_action = Some(now);
+            mru.last_close_action = Some(now);
         }
         list
     };
@@ -835,8 +909,7 @@ fn is_ableton_active() -> bool {
         ])
         .output()
     {
-        let name = String::from_utf8_lossy(&out.stdout);
-        return name.trim().contains("Live");
+        return String::from_utf8_lossy(&out.stdout).trim().contains("Live");
     }
     false
 }
@@ -861,9 +934,8 @@ fn is_shift_physically_down() -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn close_top_plugin_window_mru(_shared: &Arc<Mutex<SharedState>>) -> bool {
+fn close_top_plugin_window_mru(_mru: &Arc<Mutex<MruState>>) -> bool {
     use std::process::Command;
-    // On macOS, System Events returns `windows` in front-to-back MRU Z-order.
     let script = r#"
     tell application "System Events"
         set frontApp to name of first application process whose frontmost is true
@@ -899,7 +971,7 @@ fn close_top_plugin_window_mru(_shared: &Arc<Mutex<SharedState>>) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn close_all_plugin_windows(_shared: &Arc<Mutex<SharedState>>) -> usize {
+fn close_all_plugin_windows(_mru: &Arc<Mutex<MruState>>) -> usize {
     use std::process::Command;
     let script = r#"
     tell application "System Events"
@@ -977,18 +1049,18 @@ fn is_shift_physically_down() -> bool {
     false
 }
 #[cfg(not(any(windows, target_os = "macos")))]
-fn close_top_plugin_window_mru(_shared: &Arc<Mutex<SharedState>>) -> bool {
+fn close_top_plugin_window_mru(_mru: &Arc<Mutex<MruState>>) -> bool {
     false
 }
 #[cfg(not(any(windows, target_os = "macos")))]
-fn close_all_plugin_windows(_shared: &Arc<Mutex<SharedState>>) -> usize {
+fn close_all_plugin_windows(_mru: &Arc<Mutex<MruState>>) -> usize {
     0
 }
 #[cfg(not(any(windows, target_os = "macos")))]
 fn trigger_ableton_browser_load(_query: &str, _delay_ms: u64, _result_index: u32) {}
 
 // =========================================================================
-// Ableton Live-plugins-*.db Reader (Exact Browser Names, Vendors & IDs)
+// Ableton DB + 7-Color Tags + Stock Catalog Builder (Cached in Memory)
 // =========================================================================
 
 fn format_from_dev_identifier(dev_id: &str) -> String {
@@ -1014,152 +1086,11 @@ fn format_from_dev_identifier(dev_id: &str) -> String {
     }
 }
 
-fn find_ableton_plugins_db() -> Option<PathBuf> {
-    let mut db_dirs: Vec<PathBuf> = Vec::new();
-    #[cfg(windows)]
-    {
-        if let Some(local) = dirs::data_local_dir() {
-            db_dirs.push(local.join("Ableton").join("Live Database"));
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(home) = dirs::home_dir() {
-            db_dirs.push(
-                home.join("Library")
-                    .join("Application Support")
-                    .join("Ableton")
-                    .join("Live Database"),
-            );
-        }
-    }
-
-    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-    for dir in db_dirs {
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_file() {
-                    let fname = entry.file_name().to_string_lossy().to_lowercase();
-                    if fname.starts_with("live-plugins") && fname.ends_with(".db") {
-                        let mtime = entry
-                            .metadata()
-                            .and_then(|m| m.modified())
-                            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                        candidates.push((mtime, p));
-                    }
-                }
-            }
-        }
-    }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
-    candidates.into_iter().next().map(|(_, p)| p)
-}
-
-fn read_rows_from_sqlite_conn(conn: &Connection) -> Vec<DbPluginRecord> {
-    let mut out = Vec::new();
-    let sql = "SELECT dev_identifier, name, vendor, enabled FROM plugins \
-               WHERE dev_identifier IS NOT NULL AND dev_identifier != '' \
-               AND name IS NOT NULL AND name != ''";
-    if let Ok(mut stmt) = conn.prepare(sql) {
-        if let Ok(rows) = stmt.query_map([], |row| {
-            let dev_id: String = row.get(0)?;
-            let name: String = row.get(1)?;
-            let vendor: Option<String> = row.get(2).ok().flatten();
-            let enabled: i64 = row.get(3).unwrap_or(1);
-            Ok((dev_id, name, vendor, enabled))
-        }) {
-            for r in rows.flatten() {
-                let (dev_id, name, vendor_opt, enabled) = r;
-                let clean_name = name.trim().to_string();
-                if clean_name.is_empty() {
-                    continue;
-                }
-                let raw_vendor = vendor_opt.unwrap_or_default().trim().to_string();
-                let vendor = if raw_vendor.is_empty() {
-                    guess_vendor_from_name(&clean_name)
-                        .unwrap_or_else(|| "기타 (Other)".to_string())
-                } else {
-                    normalize_vendor_name(&raw_vendor)
-                };
-                out.push(DbPluginRecord {
-                    format: format_from_dev_identifier(&dev_id),
-                    dev_identifier: dev_id.trim().to_string(),
-                    name: clean_name,
-                    vendor,
-                    enabled: enabled != 0,
-                });
-            }
-        }
-    }
-    out
-}
-
-fn load_ableton_plugins_db() -> (Option<PathBuf>, Vec<DbPluginRecord>) {
-    let db_path = match find_ableton_plugins_db() {
-        Some(p) => p,
-        None => return (None, Vec::new()),
-    };
-
-    if let Ok(conn) = Connection::open_with_flags(
-        &db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) {
-        let _ = conn.busy_timeout(Duration::from_millis(350));
-        let rows = read_rows_from_sqlite_conn(&conn);
-        if !rows.is_empty() {
-            return (Some(db_path), rows);
-        }
-    }
-
-    let tmp_base = std::env::temp_dir().join("bbb_live_plugins_snapshot.db");
-    if fs::copy(&db_path, &tmp_base).is_ok() {
-        for suffix in ["-wal", "-shm"] {
-            let src_side = PathBuf::from(format!("{}{}", db_path.to_string_lossy(), suffix));
-            let dst_side = PathBuf::from(format!("{}{}", tmp_base.to_string_lossy(), suffix));
-            if src_side.exists() {
-                let _ = fs::copy(&src_side, &dst_side);
-            } else {
-                let _ = fs::remove_file(&dst_side);
-            }
-        }
-        if let Ok(conn) = Connection::open_with_flags(
-            &tmp_base,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
-            let rows = read_rows_from_sqlite_conn(&conn);
-            return (Some(db_path), rows);
-        }
-    }
-
-    (Some(db_path), Vec::new())
-}
-
-// =========================================================================
-// Vendor Normalization & Filesystem Fallback Helpers
-// =========================================================================
-
 fn normalize_vendor_name(raw: &str) -> String {
     let mut s = raw.trim().to_string();
     for suffix in [
-        ", Inc.",
-        " Inc.",
-        ", Inc",
-        " Inc",
-        ", LLC",
-        " LLC",
-        ", Ltd.",
-        " Ltd.",
-        ", Ltd",
-        " Ltd",
-        " GmbH & Co. KG",
-        " GmbH",
-        " Co., Ltd.",
-        " Co.",
-        " S.A.S.",
-        " B.V.",
-        " AB",
-        " AG",
+        ", Inc.", " Inc.", ", Inc", " Inc", ", LLC", " LLC", ", Ltd.", " Ltd.", ", Ltd", " Ltd",
+        " GmbH & Co. KG", " GmbH", " Co., Ltd.", " Co.", " S.A.S.", " B.V.", " AB", " AG",
         " Pty Ltd",
     ] {
         if s.len() > suffix.len() && s.ends_with(suffix) {
@@ -1199,12 +1130,6 @@ fn normalize_vendor_name(raw: &str) -> String {
     if lower.contains("sylredhel") {
         return "Sylredhel".to_string();
     }
-    if lower.contains("arturia") {
-        return "Arturia".to_string();
-    }
-    if lower.contains("waves audio") || lower == "waves" {
-        return "Waves".to_string();
-    }
     if lower.contains("solid state logic") {
         return "Solid State Logic".to_string();
     }
@@ -1214,242 +1139,119 @@ fn normalize_vendor_name(raw: &str) -> String {
     s
 }
 
-fn read_vendor_from_moduleinfo(bundle_path: &Path) -> Option<String> {
-    let candidates = [
-        bundle_path
-            .join("Contents")
-            .join("Resources")
-            .join("moduleinfo.json"),
-        bundle_path.join("Contents").join("moduleinfo.json"),
-    ];
-    for p in &candidates {
-        if let Ok(text) = fs::read_to_string(p) {
-            if let Some(fi_pos) = text.find("\"Factory Info\"") {
-                let slice = &text[fi_pos..];
-                if let Some(v_pos) = slice.find("\"Vendor\"") {
-                    let after = &slice[v_pos + 8..];
-                    if let Some(colon) = after.find(':') {
-                        let rest = after[colon + 1..].trim_start();
-                        if let Some(stripped) = rest.strip_prefix('"') {
-                            if let Some(end_q) = stripped.find('"') {
-                                let val = stripped[..end_q].trim();
-                                if !val.is_empty() {
-                                    return Some(normalize_vendor_name(val));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-#[cfg(windows)]
-fn read_vendor_from_pe_rsrc(bin_path: &Path) -> Option<String> {
-    let mut f = File::open(bin_path).ok()?;
-    let mut header = [0u8; 4096];
-    let n = f.read(&mut header).ok()?;
-    if n < 64 || &header[0..2] != b"MZ" {
-        return None;
-    }
-    let pe_off = u32::from_le_bytes([header[60], header[61], header[62], header[63]]) as usize;
-    if pe_off + 24 >= n || &header[pe_off..pe_off + 4] != b"PE\0\0" {
-        return None;
-    }
-    let num_sections = u16::from_le_bytes([header[pe_off + 6], header[pe_off + 7]]) as usize;
-    let opt_hdr_size = u16::from_le_bytes([header[pe_off + 20], header[pe_off + 21]]) as usize;
-    let sec_table = pe_off + 24 + opt_hdr_size;
-
-    let mut rsrc_offset: Option<u64> = None;
-    let mut rsrc_size: usize = 0;
-
-    for i in 0..num_sections {
-        let off = sec_table + i * 40;
-        if off + 40 > n {
-            break;
-        }
-        let sec_name = &header[off..off + 8];
-        if sec_name.starts_with(b".rsrc") {
-            let raw_size = u32::from_le_bytes([
-                header[off + 16],
-                header[off + 17],
-                header[off + 18],
-                header[off + 19],
-            ]) as usize;
-            let raw_ptr = u32::from_le_bytes([
-                header[off + 20],
-                header[off + 21],
-                header[off + 22],
-                header[off + 23],
-            ]) as u64;
-            rsrc_offset = Some(raw_ptr);
-            rsrc_size = raw_size.min(1024 * 1024);
-            break;
-        }
-    }
-
-    let raw_ptr = rsrc_offset?;
-    if rsrc_size == 0 {
-        return None;
-    }
-    f.seek(SeekFrom::Start(raw_ptr)).ok()?;
-    let mut buf = vec![0u8; rsrc_size];
-    let read_n = f.read(&mut buf).ok()?;
-    buf.truncate(read_n);
-
-    let needle: Vec<u8> = "CompanyName\0"
-        .encode_utf16()
-        .flat_map(|u| u.to_le_bytes())
-        .collect();
-
-    let pos = buf
-        .windows(needle.len())
-        .position(|w| w == needle.as_slice())?;
-    let mut cur = pos + needle.len();
-    let max_skip = (cur + 8).min(buf.len());
-    while cur + 1 < max_skip && buf[cur] == 0 && buf[cur + 1] == 0 {
-        cur += 2;
-    }
-    let mut units = Vec::new();
-    while cur + 1 < buf.len() && units.len() < 80 {
-        let u = u16::from_le_bytes([buf[cur], buf[cur + 1]]);
-        if u == 0 {
-            break;
-        }
-        units.push(u);
-        cur += 2;
-    }
-    let company = String::from_utf16_lossy(&units).trim().to_string();
-    if company.len() >= 2 && !company.eq_ignore_ascii_case("TODO") {
-        Some(normalize_vendor_name(&company))
-    } else {
-        None
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn read_vendor_from_plist(bundle_path: &Path) -> Option<String> {
-    let plist_path = bundle_path.join("Contents").join("Info.plist");
-    let text = fs::read_to_string(plist_path).ok()?;
-    if let Some(pos) = text.find("<key>name</key>") {
-        let rest = &text[pos + 15..];
-        if let Some(s1) = rest.find("<string>") {
-            let after = &rest[s1 + 8..];
-            if let Some(s2) = after.find("</string>") {
-                let val = &after[..s2];
-                if let Some(colon) = val.find(':') {
-                    let v = val[..colon].trim();
-                    if !v.is_empty() {
-                        return Some(normalize_vendor_name(v));
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn guess_vendor_from_name(plugin_name: &str) -> Option<String> {
-    let l = plugin_name.to_lowercase();
-    let rules: &[(&[&str], &str)] = &[
-        (&["fabfilter", "pro-q", "pro-l", "pro-c", "pro-r", "pro-mb", "pro-ds", "pro-g", "saturn 2", "timeless", "volcano", "twin 3"], "FabFilter"),
-        (&["uadx", "uad ", "uad-"], "Universal Audio"),
-        (&["serum", "lfotool", "ott", "cthulhu", "nerve"], "Xfer Records"),
-        (&["ozone", "neutron", "nectar", "rx ", "rx10", "rx11", "tonal balance", "neoverb", "vinyl", "trash"], "iZotope"),
-        (&["valhalla"], "Valhalla DSP"),
-        (&["shaperbox", "kickstart", "volumeshaper", "halftime", "filtershaper", "timeshaper"], "Cableguys"),
-        (&["weiss", "softube", "tube-tech", "console 1", "tape", "harmonics"], "Softube"),
-        (&["kontakt", "massive", "fm8", "absynth", "reaktor", "guitar rig", "raum", "replika", "supercharger", "solid bus", "transient master"], "Native Instruments"),
-        (&["decapitator", "echoboy", "little alterboy", "microshift", "crystallizer", "panman", "filterfreak", "phase mistress", "devil-loc", "radiator", "sie-q", "superplate", "effect rack"], "Soundtoys"),
-        (&["origami fairy", "slippery fairy", "sandpaper fairy", "choir fairy", "sine fairy", "kibitz fairy", "tube fairy", "sylredhel"], "Sylredhel"),
-        (&["soothe", "spiff", "bloom"], "oeksound"),
-        (&["arturia", "pigments", "analog lab", "mini v", "prophet", "jup-8", "cs-80", "jun-6", "dx7 v", "piano v"], "Arturia"),
-        (&["waveshell", "waves ", "cla-", "l1 ", "l2 ", "c4 ", "c6 ", "rcomp", "rvox", "h-delay", "j37", "abbey road"], "Waves"),
-        (&["kilohearts", "phase plant", "multipass", "snap heap", "khs "], "Kilohearts"),
-        (&["tdr ", "tokyo dawn"], "Tokyo Dawn Labs"),
-        (&["melda", "mauto", "mcompressor", "mequalizer", "mfreeform"], "MeldaProduction"),
-        (&["bx_", "brainworx", "shadow hills", "elysia", "spl "], "Plugin Alliance"),
-        (&["ssl ", "solid state logic"], "Solid State Logic"),
-        (&["rc-20", "addictive", "xo"], "XLN Audio"),
-        (&["diva", "zebra", "hive", "repro", "satin", "presswerk", "colour copy"], "u-he"),
-        (&["eventide", "blackhole", "h3000", "micro pitch", "shimmerverb"], "Eventide"),
-        (&["trackspacer", "spectre", "cassette"], "Wavesfactory"),
-        (&["gullfoss"], "Soundtheory"),
-        (&["span", "voxengo", "correlometer"], "Voxengo"),
-        (&["omnisphere", "keyscape", "trilian", "stylus"], "Spectrasonics"),
-        (&["vital"], "Vital Audio"),
-        (&["portal", "thermal", "movement"], "Output"),
-        (&["oxford", "sonnox"], "Sonnox"),
-    ];
-    for (keywords, vendor) in rules {
-        if keywords.iter().any(|k| l.contains(k)) {
-            return Some((*vendor).to_string());
-        }
-    }
-    None
-}
-
-fn detect_plugin_vendor_fs(path: &Path, root_dir: &Path, clean_name: &str) -> String {
-    if path.is_dir() {
-        if let Some(v) = read_vendor_from_moduleinfo(path) {
-            return v;
-        }
+fn find_ableton_plugins_db() -> Option<PathBuf> {
+    let mut db_dirs: Vec<PathBuf> = Vec::new();
+    #[cfg(windows)]
+    if let Some(local) = dirs::data_local_dir() {
+        db_dirs.push(local.join("Ableton").join("Live Database"));
     }
     #[cfg(target_os = "macos")]
-    if path.is_dir() {
-        if let Some(v) = read_vendor_from_plist(path) {
-            return v;
-        }
+    if let Some(home) = dirs::home_dir() {
+        db_dirs.push(
+            home.join("Library")
+                .join("Application Support")
+                .join("Ableton")
+                .join("Live Database"),
+        );
     }
-    #[cfg(windows)]
-    {
-        if path.is_file() {
-            if let Some(v) = read_vendor_from_pe_rsrc(path) {
-                return v;
-            }
-        } else if path.is_dir() {
-            let win_bin_dir = path.join("Contents").join("x86_64-win");
-            if let Ok(entries) = fs::read_dir(&win_bin_dir) {
-                for e in entries.flatten() {
-                    let p = e.path();
-                    if p.is_file() {
-                        if let Some(v) = read_vendor_from_pe_rsrc(&p) {
-                            return v;
-                        }
+
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for dir in db_dirs {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    let fname = entry.file_name().to_string_lossy().to_lowercase();
+                    if fname.starts_with("live-plugins") && fname.ends_with(".db") {
+                        let mtime = entry
+                            .metadata()
+                            .and_then(|m| m.modified())
+                            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                        candidates.push((mtime, p));
                     }
                 }
             }
         }
     }
-    if let Some(v) = guess_vendor_from_name(clean_name) {
-        return v;
-    }
-    if let Ok(rel) = path.strip_prefix(root_dir) {
-        let comps: Vec<String> = rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().to_string())
-            .collect();
-        if comps.len() >= 2 {
-            let folder = comps[0].trim();
-            let lower = folder.to_lowercase();
-            if !folder.is_empty()
-                && !matches!(
-                    lower.as_str(),
-                    "vst" | "vst2" | "vst3" | "plugins" | "plug-ins" | "au" | "components" | "64bit" | "x64"
-                )
-            {
-                return normalize_vendor_name(folder);
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.into_iter().next().map(|(_, p)| p)
+}
+
+fn read_rows_from_sqlite_conn(conn: &Connection) -> Vec<DbPluginRecord> {
+    let mut out = Vec::new();
+    let sql = "SELECT dev_identifier, name, vendor, enabled FROM plugins \
+               WHERE dev_identifier IS NOT NULL AND dev_identifier != '' \
+               AND name IS NOT NULL AND name != ''";
+    if let Ok(mut stmt) = conn.prepare(sql) {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            let dev_id: String = row.get(0)?;
+            let name: String = row.get(1)?;
+            let vendor: Option<String> = row.get(2).ok().flatten();
+            let enabled: i64 = row.get(3).unwrap_or(1);
+            Ok((dev_id, name, vendor, enabled))
+        }) {
+            for (dev_id, name, vendor_opt, enabled) in rows.flatten() {
+                let clean_name = name.trim().to_string();
+                if clean_name.is_empty() {
+                    continue;
+                }
+                let raw_vendor = vendor_opt.unwrap_or_default().trim().to_string();
+                let vendor = if raw_vendor.is_empty() {
+                    "Plugin".to_string()
+                } else {
+                    normalize_vendor_name(&raw_vendor)
+                };
+                out.push(DbPluginRecord {
+                    format: format_from_dev_identifier(&dev_id),
+                    dev_identifier: dev_id.trim().to_string(),
+                    name: clean_name,
+                    vendor,
+                    enabled: enabled != 0,
+                });
             }
         }
     }
-    "기타 (Other)".to_string()
+    out
 }
 
-// =========================================================================
-// Ableton Live Collections (7-Color Tags) Reader (Plugin XMP + Folder XMP)
-// =========================================================================
+fn load_ableton_plugins_db() -> Vec<DbPluginRecord> {
+    let db_path = match find_ableton_plugins_db() {
+        Some(p) => p,
+        None => return Vec::new(),
+    };
+
+    if let Ok(conn) = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
+        let _ = conn.busy_timeout(Duration::from_millis(300));
+        let rows = read_rows_from_sqlite_conn(&conn);
+        if !rows.is_empty() {
+            return rows;
+        }
+    }
+
+    let tmp_base = std::env::temp_dir().join("bbb_live_plugins_snapshot.db");
+    if fs::copy(&db_path, &tmp_base).is_ok() {
+        for suffix in ["-wal", "-shm"] {
+            let src_side = PathBuf::from(format!("{}{}", db_path.to_string_lossy(), suffix));
+            let dst_side = PathBuf::from(format!("{}{}", tmp_base.to_string_lossy(), suffix));
+            if src_side.exists() {
+                let _ = fs::copy(&src_side, &dst_side);
+            } else {
+                let _ = fs::remove_file(&dst_side);
+            }
+        }
+        if let Ok(conn) = Connection::open_with_flags(
+            &tmp_base,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            return read_rows_from_sqlite_conn(&conn);
+        }
+    }
+
+    Vec::new()
+}
 
 fn find_ableton_user_library(custom_path: Option<&str>) -> Option<PathBuf> {
     if let Some(c) = custom_path {
@@ -1485,12 +1287,7 @@ fn find_ableton_user_library(custom_path: Option<&str>) -> Option<PathBuf> {
         }
     }
 
-    for p in candidates {
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    None
+    candidates.into_iter().find(|p| p.exists())
 }
 
 fn xml_unescape(input: &str) -> String {
@@ -1614,7 +1411,6 @@ fn extract_top_level_rdf_li_blocks(content: &str) -> Vec<&str> {
             i = close_idx + "</rdf:li>".len();
         }
     }
-
     blocks
 }
 
@@ -1655,7 +1451,7 @@ fn extract_colors_from_block(block: &str) -> Vec<u8> {
     colors
 }
 
-fn classify_and_clean_ableton_file(raw_path: &str) -> (String, String) {
+fn classify_and_clean_ableton_file(raw_path: &str) -> Option<(String, String)> {
     let file_part = raw_path
         .trim()
         .rsplit(['/', '\\'])
@@ -1677,10 +1473,12 @@ fn classify_and_clean_ableton_file(raw_path: &str) -> (String, String) {
     ] {
         if lower.ends_with(ext) {
             let clean = file_part[..file_part.len() - ext.len()].trim().to_string();
-            return (clean, kind.to_string());
+            if !clean.is_empty() {
+                return Some((clean, kind.to_string()));
+            }
         }
     }
-    (file_part.to_string(), "Item".to_string())
+    None
 }
 
 fn collect_xmp_files_in_dir(
@@ -1734,144 +1532,55 @@ fn find_ableton_folder_info_xmps(
     }
 }
 
-fn build_ableton_collections_data(
-    custom_user_library: Option<&str>,
-) -> (
-    AbletonCollectionsReport,
-    Vec<DbPluginRecord>,
-    HashMap<String, Vec<u8>>,
-    HashMap<String, Vec<u8>>,
+fn collect_user_library_presets(
+    dir: &Path,
+    depth: usize,
+    seen: &mut HashSet<String>,
+    name_colors: &HashMap<String, u8>,
+    out: &mut Vec<CatalogItem>,
 ) {
-    let (db_path_opt, db_plugins) = load_ableton_plugins_db();
-
-    let mut db_by_dev_id: HashMap<String, &DbPluginRecord> = HashMap::new();
-    for rec in &db_plugins {
-        let key = rec.dev_identifier.to_lowercase();
-        match db_by_dev_id.get(&key) {
-            Some(existing) if existing.enabled && !rec.enabled => {}
-            _ => {
-                db_by_dev_id.insert(key, rec);
-            }
-        }
+    if depth == 0 || !dir.exists() || out.len() > 2500 {
+        return;
     }
-
-    let mut groups: Vec<AbletonCollectionGroup> = (0..7)
-        .map(|i| AbletonCollectionGroup {
-            color_index: i as u8,
-            name: ABLETON_COLOR_DEFAULT_NAMES[i].to_string(),
-            hex: ABLETON_COLOR_HEX[i].to_string(),
-            items: Vec::new(),
-        })
-        .collect();
-
-    let user_lib = find_ableton_user_library(custom_user_library);
-    let mut xmp_files = Vec::new();
-    let mut seen_xmp_paths = HashSet::new();
-
-    if let Some(ref lib_path) = user_lib {
-        find_ableton_folder_info_xmps(lib_path, 4, &mut xmp_files, &mut seen_xmp_paths);
-    }
-
-    let mut seen_per_color: [HashSet<String>; 7] = Default::default();
-    let mut dev_id_colors: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut name_colors: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut xmp_read = 0usize;
-
-    for xmp in &xmp_files {
-        if let Ok(content) = fs::read_to_string(xmp) {
-            xmp_read += 1;
-            let resource = extract_tag_value(&content, "ablFR:resource").unwrap_or_default();
-
-            if resource.eq_ignore_ascii_case("plugin") || content.contains("<ablFR:deviceId>") {
-                if let Some(dev_id) = extract_tag_value(&content, "ablFR:deviceId") {
-                    let colors = extract_colors_from_block(&content);
-                    if !colors.is_empty() {
-                        let dev_key = dev_id.to_lowercase();
-                        let entry = dev_id_colors.entry(dev_key.clone()).or_default();
-                        for &c in &colors {
-                            if !entry.contains(&c) {
-                                entry.push(c);
-                            }
-                        }
-
-                        if let Some(rec) = db_by_dev_id.get(&dev_key) {
-                            let n_entry = name_colors.entry(rec.name.to_lowercase()).or_default();
-                            for &c in &colors {
-                                if !n_entry.contains(&c) {
-                                    n_entry.push(c);
-                                }
-                            }
-                            for &color_idx in &colors {
-                                let dedup_key = format!("plugin:{}", rec.name.to_lowercase());
-                                if seen_per_color[color_idx as usize].insert(dedup_key) {
-                                    groups[color_idx as usize].items.push(AbletonTaggedItem {
-                                        name: rec.name.clone(),
-                                        search_query: rec.name.clone(),
-                                        vendor: Some(rec.vendor.clone()),
-                                        dev_id: Some(rec.dev_identifier.clone()),
-                                        kind: rec.format.clone(),
-                                        color_index: color_idx,
-                                        color_hex: ABLETON_COLOR_HEX[color_idx as usize]
-                                            .to_string(),
-                                    });
-                                }
-                            }
-                        }
-                    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let fname = entry.file_name().to_string_lossy().to_string();
+            let low = fname.to_lowercase();
+            if p.is_dir() {
+                if low.starts_with('.')
+                    || matches!(
+                        low.as_str(),
+                        "samples"
+                            | "clips"
+                            | "projects"
+                            | "backup"
+                            | "ableton project info"
+                            | "ableton folder info"
+                            | "remote scripts"
+                            | "grooves"
+                            | "templates"
+                    )
+                {
+                    continue;
                 }
-                continue;
-            }
-
-            if content.contains("<ablFR:items>") {
-                let blocks = extract_top_level_rdf_li_blocks(&content);
-                for block in blocks {
-                    let raw_path = match extract_tag_value(block, "ablFR:filePath") {
-                        Some(v) if !v.is_empty() => v,
-                        _ => continue,
-                    };
-                    let low = raw_path.to_lowercase();
-                    if low.ends_with(".wav")
-                        || low.ends_with(".aif")
-                        || low.ends_with(".aiff")
-                        || low.ends_with(".mp3")
-                        || low.ends_with(".flac")
-                        || low.ends_with(".ogg")
-                        || low.ends_with(".als")
-                        || low.ends_with(".alc")
-                        || low.ends_with(".mid")
-                        || low.ends_with(".asd")
-                    {
-                        continue;
-                    }
-
-                    let colors = extract_colors_from_block(block);
-                    if colors.is_empty() {
-                        continue;
-                    }
-
-                    let (clean_name, kind) = classify_and_clean_ableton_file(&raw_path);
-                    if clean_name.is_empty() {
-                        continue;
-                    }
-
-                    let n_entry = name_colors.entry(clean_name.to_lowercase()).or_default();
-                    for &c in &colors {
-                        if !n_entry.contains(&c) {
-                            n_entry.push(c);
-                        }
-                    }
-
-                    for &color_idx in &colors {
-                        let dedup_key = format!("file:{}", clean_name.to_lowercase());
-                        if seen_per_color[color_idx as usize].insert(dedup_key) {
-                            groups[color_idx as usize].items.push(AbletonTaggedItem {
-                                name: clean_name.clone(),
-                                search_query: clean_name.clone(),
+                collect_user_library_presets(&p, depth - 1, seen, name_colors, out);
+            } else if p.is_file() {
+                if let Some((clean, kind)) = classify_and_clean_ableton_file(&fname) {
+                    if matches!(kind.as_str(), "Rack" | "Device" | "M4L" | "Preset") {
+                        let key = format!("preset:{}", clean.to_lowercase());
+                        if seen.insert(key) {
+                            let c_idx = name_colors.get(&clean.to_lowercase()).copied();
+                            out.push(CatalogItem {
+                                name: clean.clone(),
+                                search_query: clean,
+                                sub: "User Library".to_string(),
+                                kind,
                                 vendor: None,
                                 dev_id: None,
-                                kind: kind.clone(),
-                                color_index: color_idx,
-                                color_hex: ABLETON_COLOR_HEX[color_idx as usize].to_string(),
+                                uri: None,
+                                color_index: c_idx,
+                                color_hex: c_idx.map(|c| ABLETON_COLOR_HEX[c as usize].to_string()),
                             });
                         }
                     }
@@ -1879,332 +1588,282 @@ fn build_ableton_collections_data(
             }
         }
     }
-
-    for g in &mut groups {
-        g.items.sort_by(|a, b| {
-            let a_is_plugin = a.vendor.is_some();
-            let b_is_plugin = b.vendor.is_some();
-            b_is_plugin
-                .cmp(&a_is_plugin)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
-    }
-
-    let report = AbletonCollectionsReport {
-        user_library_path: user_lib.map(|p| p.to_string_lossy().to_string()),
-        plugins_db_path: db_path_opt.map(|p| p.to_string_lossy().to_string()),
-        plugins_db_count: db_plugins.len(),
-        xmp_files_read: xmp_read,
-        collections: groups,
-    };
-
-    (report, db_plugins, dev_id_colors, name_colors)
 }
 
-// =========================================================================
-// Plugin Scanner (Ableton Live-plugins-1.db Primary + Filesystem Fallback)
-// =========================================================================
+fn build_local_catalog(custom_user_library: Option<&str>) -> Vec<CatalogItem> {
+    let db_plugins = load_ableton_plugins_db();
+    let user_lib = find_ableton_user_library(custom_user_library);
 
-fn collect_plugins_in_dir_fs(
-    dir: &Path,
-    root_dir: &Path,
-    ext: &str,
-    format_label: &str,
-    depth: usize,
-    seen: &mut HashSet<String>,
-    name_colors: &HashMap<String, Vec<u8>>,
-    out: &mut Vec<ScannedPlugin>,
-) {
-    if depth == 0 || !dir.exists() {
-        return;
+    let mut xmp_files = Vec::new();
+    let mut seen_xmps = HashSet::new();
+    if let Some(ref lib_path) = user_lib {
+        find_ableton_folder_info_xmps(lib_path, 4, &mut xmp_files, &mut seen_xmps);
     }
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let file_name = entry.file_name().to_string_lossy().to_string();
-            let lower = file_name.to_lowercase();
-            if lower.ends_with(ext) {
-                let clean = file_name[..file_name.len() - ext.len()].trim().to_string();
-                let key = clean.to_lowercase();
-                if !clean.is_empty() && seen.insert(key.clone()) {
-                    let vendor = detect_plugin_vendor_fs(&path, root_dir, &clean);
-                    let first_color = name_colors.get(&key).and_then(|v| v.first().copied());
-                    out.push(ScannedPlugin {
-                        name: clean,
-                        vendor,
-                        format: format_label.to_string(),
-                        dev_id: None,
-                        color_index: first_color,
-                        color_hex: first_color.map(|c| ABLETON_COLOR_HEX[c as usize].to_string()),
-                        collection_name: first_color
-                            .map(|c| ABLETON_COLOR_DEFAULT_NAMES[c as usize].to_string()),
-                        source: "filesystem".to_string(),
-                    });
+
+    let mut dev_id_colors: HashMap<String, u8> = HashMap::new();
+    let mut name_colors: HashMap<String, u8> = HashMap::new();
+    let mut xmp_file_items: Vec<(String, String, u8)> = Vec::new();
+
+    for xmp in &xmp_files {
+        if let Ok(content) = fs::read_to_string(xmp) {
+            let resource = extract_tag_value(&content, "ablFR:resource").unwrap_or_default();
+            if resource.eq_ignore_ascii_case("plugin") || content.contains("<ablFR:deviceId>") {
+                if let Some(dev_id) = extract_tag_value(&content, "ablFR:deviceId") {
+                    let colors = extract_colors_from_block(&content);
+                    if let Some(&first_c) = colors.first() {
+                        dev_id_colors
+                            .entry(dev_id.to_lowercase())
+                            .or_insert(first_c);
+                    }
                 }
-            } else if path.is_dir() {
-                collect_plugins_in_dir_fs(
-                    &path,
-                    root_dir,
-                    ext,
-                    format_label,
-                    depth - 1,
-                    seen,
-                    name_colors,
-                    out,
-                );
+                continue;
+            }
+            if content.contains("<ablFR:items>") {
+                for block in extract_top_level_rdf_li_blocks(&content) {
+                    if let Some(raw_path) = extract_tag_value(block, "ablFR:filePath") {
+                        let colors = extract_colors_from_block(block);
+                        if let Some(&first_c) = colors.first() {
+                            if let Some((clean, kind)) = classify_and_clean_ableton_file(&raw_path) {
+                                name_colors
+                                    .entry(clean.to_lowercase())
+                                    .or_insert(first_c);
+                                xmp_file_items.push((clean, kind, first_c));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
-}
 
-#[tauri::command]
-fn scan_installed_plugins(state: tauri::State<'_, Arc<Mutex<SharedState>>>) -> Vec<ScannedPlugin> {
-    let custom_lib = state.lock().unwrap().config.ableton_user_library.clone();
-    let (_report, db_plugins, dev_id_colors, name_colors) =
-        build_ableton_collections_data(custom_lib.as_deref());
+    let mut out: Vec<CatalogItem> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
 
-    let mut results: Vec<ScannedPlugin> = Vec::new();
-
+    // 1. Ableton Live-plugins-1.db plugins
     if !db_plugins.is_empty() {
         let has_any_enabled = db_plugins.iter().any(|p| p.enabled);
-        let mut seen_names: HashMap<String, usize> = HashMap::new();
+        let mut by_key: HashMap<String, usize> = HashMap::new();
 
         for rec in &db_plugins {
             if has_any_enabled && !rec.enabled {
                 continue;
             }
             let dev_key = rec.dev_identifier.to_lowercase();
-            let name_key = format!("{}::{}", rec.vendor.to_lowercase(), rec.name.to_lowercase());
-
-            let first_color = dev_id_colors
+            let name_key = format!("plugin:{}::{}", rec.vendor.to_lowercase(), rec.name.to_lowercase());
+            let c_idx = dev_id_colors
                 .get(&dev_key)
-                .and_then(|v| v.first().copied())
-                .or_else(|| {
-                    name_colors
-                        .get(&rec.name.to_lowercase())
-                        .and_then(|v| v.first().copied())
-                });
+                .copied()
+                .or_else(|| name_colors.get(&rec.name.to_lowercase()).copied());
 
-            let item = ScannedPlugin {
+            let item = CatalogItem {
                 name: rec.name.clone(),
-                vendor: rec.vendor.clone(),
-                format: rec.format.clone(),
+                search_query: rec.name.clone(),
+                sub: rec.vendor.clone(),
+                kind: rec.format.clone(),
+                vendor: Some(rec.vendor.clone()),
                 dev_id: Some(rec.dev_identifier.clone()),
-                color_index: first_color,
-                color_hex: first_color.map(|c| ABLETON_COLOR_HEX[c as usize].to_string()),
-                collection_name: first_color
-                    .map(|c| ABLETON_COLOR_DEFAULT_NAMES[c as usize].to_string()),
-                source: "ableton_db".to_string(),
+                uri: None,
+                color_index: c_idx,
+                color_hex: c_idx.map(|c| ABLETON_COLOR_HEX[c as usize].to_string()),
             };
 
-            if let Some(&existing_idx) = seen_names.get(&name_key) {
-                let existing_is_vst3 = results[existing_idx].format.starts_with("VST3");
-                let new_is_vst3 = item.format.starts_with("VST3");
-                if new_is_vst3 && !existing_is_vst3 {
-                    results[existing_idx] = item;
-                } else if results[existing_idx].color_index.is_none() && item.color_index.is_some()
-                {
-                    results[existing_idx].color_index = item.color_index;
-                    results[existing_idx].color_hex = item.color_hex;
-                    results[existing_idx].collection_name = item.collection_name;
+            if let Some(&idx) = by_key.get(&name_key) {
+                if item.kind.starts_with("VST3") && !out[idx].kind.starts_with("VST3") {
+                    out[idx] = item;
+                } else if out[idx].color_index.is_none() && item.color_index.is_some() {
+                    out[idx].color_index = item.color_index;
+                    out[idx].color_hex = item.color_hex;
                 }
             } else {
-                seen_names.insert(name_key, results.len());
-                results.push(item);
+                by_key.insert(name_key, out.len());
+                seen.insert(format!("name:{}", rec.name.to_lowercase()));
+                out.push(item);
             }
         }
     }
 
-    if results.is_empty() {
-        let mut seen = HashSet::new();
-        #[cfg(windows)]
-        {
-            let vst3_dirs = [
-                PathBuf::from(r"C:\Program Files\Common Files\VST3"),
-                PathBuf::from(r"C:\Program Files (x86)\Common Files\VST3"),
-            ];
-            for d in &vst3_dirs {
-                collect_plugins_in_dir_fs(d, d, ".vst3", "VST3", 4, &mut seen, &name_colors, &mut results);
-            }
-            let vst2_dirs = [
-                PathBuf::from(r"C:\Program Files\VSTPlugins"),
-                PathBuf::from(r"C:\Program Files\Steinberg\VSTPlugins"),
-                PathBuf::from(r"C:\Program Files\Common Files\VST2"),
-            ];
-            for d in &vst2_dirs {
-                collect_plugins_in_dir_fs(d, d, ".dll", "VST2", 3, &mut seen, &name_colors, &mut results);
-            }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let mut vst3_dirs = vec![PathBuf::from("/Library/Audio/Plug-Ins/VST3")];
-            let mut au_dirs = vec![PathBuf::from("/Library/Audio/Plug-Ins/Components")];
-            if let Some(home) = dirs::home_dir() {
-                vst3_dirs.push(home.join("Library/Audio/Plug-Ins/VST3"));
-                au_dirs.push(home.join("Library/Audio/Plug-Ins/Components"));
-            }
-            for d in &vst3_dirs {
-                collect_plugins_in_dir_fs(d, d, ".vst3", "VST3", 4, &mut seen, &name_colors, &mut results);
-            }
-            for d in &au_dirs {
-                collect_plugins_in_dir_fs(d, d, ".component", "AU", 2, &mut seen, &name_colors, &mut results);
-            }
+    // 2. XMP tagged racks/presets/devices
+    for (clean, kind, c_idx) in xmp_file_items {
+        let key = format!("preset:{}", clean.to_lowercase());
+        if seen.insert(key) {
+            out.push(CatalogItem {
+                name: clean.clone(),
+                search_query: clean,
+                sub: "User Library".to_string(),
+                kind,
+                vendor: None,
+                dev_id: None,
+                uri: None,
+                color_index: Some(c_idx),
+                color_hex: Some(ABLETON_COLOR_HEX[c_idx as usize].to_string()),
+            });
         }
     }
 
-    results.sort_by(|a, b| {
-        let va = if a.vendor.starts_with("기타") {
-            "zzz".to_string()
-        } else {
-            a.vendor.to_lowercase()
-        };
-        let vb = if b.vendor.starts_with("기타") {
-            "zzz".to_string()
-        } else {
-            b.vendor.to_lowercase()
-        };
-        va.cmp(&vb)
+    // 3. Ableton stock devices
+    for &(name, kind) in STOCK_DEVICES {
+        let low = name.to_lowercase();
+        let c_idx = name_colors.get(&low).copied();
+        if seen.insert(format!("stock:{}", low)) {
+            out.push(CatalogItem {
+                name: name.to_string(),
+                search_query: name.to_string(),
+                sub: "Ableton".to_string(),
+                kind: kind.to_string(),
+                vendor: Some("Ableton".to_string()),
+                dev_id: None,
+                uri: None,
+                color_index: c_idx,
+                color_hex: c_idx.map(|c| ABLETON_COLOR_HEX[c as usize].to_string()),
+            });
+        }
+    }
+
+    // 4. User Library racks / presets / M4L
+    if let Some(ref lib_path) = user_lib {
+        collect_user_library_presets(lib_path, 4, &mut seen, &name_colors, &mut out);
+    }
+
+    out.sort_by(|a, b| {
+        b.color_index
+            .is_some()
+            .cmp(&a.color_index.is_some())
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
-    results
-}
-
-#[tauri::command]
-fn scan_ableton_collections(
-    state: tauri::State<'_, Arc<Mutex<SharedState>>>,
-    custom_path: Option<String>,
-) -> AbletonCollectionsReport {
-    let fallback = state.lock().unwrap().config.ableton_user_library.clone();
-    let effective = custom_path
-        .filter(|s| !s.trim().is_empty())
-        .or(fallback);
-    let (report, _, _, _) = build_ableton_collections_data(effective.as_deref());
-    report
+    out
 }
 
 // =========================================================================
-// Tauri Window & Command Handlers
+// Window Control Helpers
 // =========================================================================
 
-fn open_settings_window(app: &AppHandle) {
+fn open_settings_window(app: &AppHandle, atomics: &HookAtomics) {
     if let Some(rad) = app.get_webview_window("radial") {
         let _ = rad.hide();
+        atomics.radial_visible.store(false, Ordering::Relaxed);
+        atomics.editing_mode.store(false, Ordering::Relaxed);
     }
     if let Some(win) = app.get_webview_window("settings") {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+        atomics.settings_visible.store(true, Ordering::Relaxed);
     }
 }
 
-fn show_radial_at_cursor(app: &AppHandle, x: f64, y: f64) {
-    if let Some(win) = app.get_webview_window("radial") {
-        #[cfg(target_os = "macos")]
-        {
-            let half = 220.0;
-            let pos = tauri::LogicalPosition::new(x - half, y - half);
-            let _ = win.set_position(pos);
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let scale = win.scale_factor().unwrap_or(1.0);
-            let half = 220.0 * scale;
-            let pos = tauri::PhysicalPosition::new((x - half) as i32, (y - half) as i32);
-            let _ = win.set_position(pos);
-        }
-        let _ = win.show();
-        let _ = win.set_focus();
-        let _ = app.emit("radial-opened", ());
-    }
-}
-
-#[tauri::command]
-fn get_config(state: tauri::State<'_, Arc<Mutex<SharedState>>>) -> AppConfig {
-    state.lock().unwrap().config.clone()
-}
-
-#[tauri::command]
-fn save_config(
-    app: AppHandle,
-    state: tauri::State<'_, Arc<Mutex<SharedState>>>,
-    mut new_config: AppConfig,
-) -> Result<AppConfig, String> {
-    if new_config.items.len() > MAX_ITEMS {
-        return Err(format!("최대 {}개까지만 등록할 수 있습니다.", MAX_ITEMS));
-    }
-    for item in &mut new_config.items {
-        if item.result_index == 0 {
-            item.result_index = 1;
-        }
-    }
-    if new_config.load_mode != "bridge" && new_config.load_mode != "macro" {
-        new_config.load_mode = "bridge".to_string();
-    }
-    if new_config.close_all_shortcut != "shift_esc"
-        && new_config.close_all_shortcut != "hold_esc"
-        && new_config.close_all_shortcut != "disabled"
-    {
-        new_config.close_all_shortcut = "shift_esc".to_string();
-    }
-    new_config.search_delay_ms = new_config.search_delay_ms.clamp(120, 1000);
-    save_config_to_disk(&new_config)?;
-    {
-        let mut st = state.lock().unwrap();
-        st.config = new_config.clone();
-    }
-    let _ = app.emit("config-updated", new_config.clone());
-    Ok(new_config)
-}
-
-#[tauri::command]
-fn get_bridge_status(state: tauri::State<'_, Arc<Mutex<SharedState>>>) -> BridgeStatus {
-    let custom_lib = state.lock().unwrap().config.ableton_user_library.clone();
-    compute_bridge_status(custom_lib.as_deref())
-}
-
-#[tauri::command]
-fn install_ableton_bridge(
-    state: tauri::State<'_, Arc<Mutex<SharedState>>>,
-) -> Result<BridgeStatus, String> {
-    let custom_lib = state.lock().unwrap().config.ableton_user_library.clone();
-    let target = bridge_script_target_path(custom_lib.as_deref()).ok_or_else(|| {
-        "Ableton User Library 폴더를 찾지 못했습니다. [동작 설정]에서 User Library 경로를 먼저 지정해 주세요."
-            .to_string()
-    })?;
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("폴더 생성 실패: {}", e))?;
-    }
-    fs::write(&target, BRIDGE_SCRIPT_PY).map_err(|e| format!("스크립트 저장 실패: {}", e))?;
-    Ok(compute_bridge_status(custom_lib.as_deref()))
-}
-
-#[tauri::command]
-fn refresh_bridge_cache() -> Result<u64, String> {
-    let resp = bridge_udp_request(&serde_json::json!({ "cmd": "refresh_cache" }), 3000)?;
-    if resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-        Ok(resp.get("count").and_then(|v| v.as_u64()).unwrap_or(0))
-    } else {
-        Err("캐시 갱신 실패".to_string())
-    }
-}
-
-#[tauri::command]
-fn hide_menu(app: AppHandle) {
+fn hide_radial_window(app: &AppHandle, atomics: &HookAtomics) {
+    atomics.radial_visible.store(false, Ordering::Relaxed);
+    atomics.editing_mode.store(false, Ordering::Relaxed);
     if let Some(win) = app.get_webview_window("radial") {
         let _ = win.hide();
     }
 }
 
+fn show_radial_at_cursor(app: &AppHandle, atomics: &HookAtomics, x: f64, y: f64) {
+    if let Some(win) = app.get_webview_window("radial") {
+        atomics.editing_mode.store(false, Ordering::Relaxed);
+        #[cfg(target_os = "macos")]
+        {
+            let pos = tauri::LogicalPosition::new(x - RADIAL_CENTER_X, y - RADIAL_CENTER_Y);
+            let _ = win.set_position(pos);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let scale = win.scale_factor().unwrap_or(1.0);
+            let pos = tauri::PhysicalPosition::new(
+                (x - RADIAL_CENTER_X * scale) as i32,
+                (y - RADIAL_CENTER_Y * scale) as i32,
+            );
+            let _ = win.set_position(pos);
+        }
+        let _ = win.show();
+        let _ = win.set_focus();
+        atomics.radial_visible.store(true, Ordering::Relaxed);
+        let _ = app.emit("radial-opened", serde_json::json!({ "edit": false }));
+    }
+}
+
+fn show_radial_layout_mode(app: &AppHandle, atomics: &HookAtomics) {
+    if let Some(set_win) = app.get_webview_window("settings") {
+        let _ = set_win.hide();
+        atomics.settings_visible.store(false, Ordering::Relaxed);
+    }
+    if let Some(win) = app.get_webview_window("radial") {
+        atomics.editing_mode.store(true, Ordering::Relaxed);
+        let _ = win.center();
+        let _ = win.show();
+        let _ = win.set_focus();
+        atomics.radial_visible.store(true, Ordering::Relaxed);
+        let _ = app.emit("radial-opened", serde_json::json!({ "edit": true }));
+    }
+}
+
+// =========================================================================
+// Tauri Commands (All blocking/network calls are async spawn_blocking!)
+// =========================================================================
+
 #[tauri::command]
-fn hide_settings(app: AppHandle) {
+fn get_config(state: tauri::State<'_, Arc<AppState>>) -> AppConfig {
+    state.config.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn save_config(
+    app: AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+    mut new_config: AppConfig,
+) -> Result<AppConfig, String> {
+    if new_config.items.len() > MAX_ITEMS {
+        return Err(format!("최대 {}개", MAX_ITEMS));
+    }
+    normalize_config(&mut new_config);
+    save_config_to_disk(&new_config)?;
+    {
+        let mut cfg = state.config.lock().unwrap();
+        *cfg = new_config.clone();
+    }
+    state.atomics.sync_from_config(&new_config);
+    *state.catalog_cache.lock().unwrap() = None;
+    let _ = app.emit("config-updated", new_config.clone());
+    Ok(new_config)
+}
+
+#[tauri::command]
+fn set_editing_mode(
+    app: AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+    editing: bool,
+) {
+    state.atomics.editing_mode.store(editing, Ordering::Relaxed);
+    if editing {
+        if let Some(win) = app.get_webview_window("radial") {
+            let _ = win.center();
+            let _ = win.set_focus();
+        }
+    }
+}
+
+#[tauri::command]
+fn hide_menu(app: AppHandle, state: tauri::State<'_, Arc<AppState>>) {
+    hide_radial_window(&app, &state.atomics);
+}
+
+#[tauri::command]
+fn hide_settings(app: AppHandle, state: tauri::State<'_, Arc<AppState>>) {
+    state.atomics.settings_visible.store(false, Ordering::Relaxed);
     if let Some(win) = app.get_webview_window("settings") {
         let _ = win.hide();
     }
 }
 
 #[tauri::command]
-fn open_settings(app: AppHandle) {
-    open_settings_window(&app);
+fn open_settings(app: AppHandle, state: tauri::State<'_, Arc<AppState>>) {
+    open_settings_window(&app, &state.atomics);
+}
+
+#[tauri::command]
+fn open_layout_mode(app: AppHandle, state: tauri::State<'_, Arc<AppState>>) {
+    show_radial_layout_mode(&app, &state.atomics);
 }
 
 #[tauri::command]
@@ -2221,35 +1880,226 @@ fn open_config_dir() {
 }
 
 #[tauri::command]
+async fn get_bridge_status(state: tauri::State<'_, Arc<AppState>>) -> Result<BridgeStatus, String> {
+    let custom_lib = state.config.lock().unwrap().ableton_user_library.clone();
+    tauri::async_runtime::spawn_blocking(move || compute_bridge_status(custom_lib.as_deref()))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn install_ableton_bridge(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<BridgeStatus, String> {
+    let custom_lib = state.config.lock().unwrap().ableton_user_library.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let target = bridge_script_target_path(custom_lib.as_deref())
+            .ok_or_else(|| "User Library 경로를 찾을 수 없습니다.".to_string())?;
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&target, BRIDGE_SCRIPT_PY).map_err(|e| e.to_string())?;
+        Ok(compute_bridge_status(custom_lib.as_deref()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn refresh_bridge_cache() -> Result<u64, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let resp = bridge_udp_request(&serde_json::json!({ "cmd": "refresh_cache" }), 2500)?;
+        if resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+            Ok(resp.get("count").and_then(|v| v.as_u64()).unwrap_or(0))
+        } else {
+            Err("캐시 갱신 실패".to_string())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn search_catalog(
+    state: tauri::State<'_, Arc<AppState>>,
+    query: String,
+    color_index: Option<u8>,
+) -> Result<Vec<CatalogItem>, String> {
+    let state_arc = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        // 1. Get or build local catalog (cached 120s)
+        let local_items = {
+            let mut cache = state_arc.catalog_cache.lock().unwrap();
+            let valid = cache
+                .as_ref()
+                .map(|(t, _)| t.elapsed() < Duration::from_secs(120))
+                .unwrap_or(false);
+            if valid {
+                cache.as_ref().unwrap().1.clone()
+            } else {
+                drop(cache);
+                let custom_lib = state_arc.config.lock().unwrap().ableton_user_library.clone();
+                let built = build_local_catalog(custom_lib.as_deref());
+                *state_arc.catalog_cache.lock().unwrap() = Some((Instant::now(), built.clone()));
+                built
+            }
+        };
+
+        let q_low = query.trim().to_lowercase();
+        let tokens: Vec<&str> = q_low.split_whitespace().collect();
+
+        let mut results: Vec<(i32, CatalogItem)> = Vec::new();
+        let mut seen_names: HashSet<String> = HashSet::new();
+
+        for item in &local_items {
+            if let Some(ci) = color_index {
+                if item.color_index != Some(ci) {
+                    continue;
+                }
+            }
+            let n_low = item.name.to_lowercase();
+            let s_low = item.sub.to_lowercase();
+            let k_low = item.kind.to_lowercase();
+
+            let score = if q_low.is_empty() {
+                if item.color_index.is_some() { 500 } else { 100 }
+            } else if n_low == q_low {
+                1000
+            } else if n_low.starts_with(&q_low) {
+                700
+            } else if n_low.contains(&q_low) {
+                450
+            } else if s_low.contains(&q_low) {
+                300
+            } else if tokens.len() >= 2
+                && tokens
+                    .iter()
+                    .all(|t| n_low.contains(t) || s_low.contains(t) || k_low.contains(t))
+            {
+                280
+            } else {
+                continue;
+            };
+
+            seen_names.insert(n_low);
+            results.push((score, item.clone()));
+        }
+
+        // 2. If user typed a query (and not filtering by a specific color tag), also query live BBB_Bridge
+        if !q_low.is_empty() && color_index.is_none() {
+            if let Ok(resp) = bridge_udp_request(
+                &serde_json::json!({ "cmd": "search", "query": query.trim(), "limit": 24 }),
+                260,
+            ) {
+                if let Some(arr) = resp.get("items").and_then(|v| v.as_array()) {
+                    for entry in arr {
+                        let name = match entry.get("name").and_then(|v| v.as_str()) {
+                            Some(n) if !n.trim().is_empty() => n.trim().to_string(),
+                            _ => continue,
+                        };
+                        let uri = entry
+                            .get("uri")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+                        let root = entry
+                            .get("root")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Live");
+                        let sub = entry
+                            .get("sub")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(root)
+                            .to_string();
+
+                        let n_low = name.to_lowercase();
+                        // Enrich existing local match with exact Ableton URI if found
+                        if let Some((_, existing)) =
+                            results.iter_mut().find(|(_, it)| it.name.to_lowercase() == n_low)
+                        {
+                            if existing.uri.is_none() {
+                                existing.uri = uri;
+                            }
+                            continue;
+                        }
+                        if seen_names.insert(n_low.clone()) {
+                            let sc = if n_low == q_low {
+                                980
+                            } else if n_low.starts_with(&q_low) {
+                                680
+                            } else {
+                                410
+                            };
+                            let kind = match root {
+                                "plugins" => "Plugin",
+                                "audio_effects" => "Audio Effect",
+                                "instruments" => "Instrument",
+                                "midi_effects" => "MIDI Effect",
+                                "max_for_live" => "M4L",
+                                "user_library" => "Preset",
+                                _ => "Live",
+                            }
+                            .to_string();
+                            results.push((
+                                sc,
+                                CatalogItem {
+                                    name: name.clone(),
+                                    search_query: name,
+                                    sub,
+                                    kind,
+                                    vendor: None,
+                                    dev_id: None,
+                                    uri,
+                                    color_index: None,
+                                    color_hex: None,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        results.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.name.len().cmp(&b.1.name.len()))
+                .then_with(|| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()))
+        });
+        Ok(results.into_iter().take(40).map(|(_, it)| it).collect())
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn load_plugin(
     app: AppHandle,
-    state: tauri::State<'_, Arc<Mutex<SharedState>>>,
+    state: tauri::State<'_, Arc<AppState>>,
     query: String,
     label: Option<String>,
     dev_id: Option<String>,
     vendor: Option<String>,
+    uri: Option<String>,
     result_index: Option<u32>,
 ) {
     let (delay, load_mode, fallback) = {
-        let st = state.lock().unwrap();
+        let cfg = state.config.lock().unwrap();
         (
-            st.config.search_delay_ms,
-            st.config.load_mode.clone(),
-            st.config.fallback_to_macro,
+            cfg.search_delay_ms,
+            cfg.load_mode.clone(),
+            cfg.fallback_to_macro,
         )
     };
     let idx = result_index.unwrap_or(1).clamp(1, 15);
 
-    if let Some(win) = app.get_webview_window("radial") {
-        let _ = win.hide();
-    }
+    hide_radial_window(&app, &state.atomics);
 
     thread::spawn(move || {
-        let _ = execute_plugin_load(
+        execute_plugin_load(
             &query,
             label.as_deref(),
             dev_id.as_deref(),
             vendor.as_deref(),
+            uri.as_deref(),
             idx,
             &load_mode,
             fallback,
@@ -2258,328 +2108,327 @@ fn load_plugin(
     });
 }
 
-#[tauri::command]
-fn test_load_plugin(
-    state: tauri::State<'_, Arc<Mutex<SharedState>>>,
-    query: String,
-    label: Option<String>,
-    dev_id: Option<String>,
-    vendor: Option<String>,
-    result_index: Option<u32>,
-) -> LoadOutcome {
-    let (delay, load_mode, fallback) = {
-        let st = state.lock().unwrap();
-        (
-            st.config.search_delay_ms,
-            st.config.load_mode.clone(),
-            st.config.fallback_to_macro,
-        )
-    };
-    let idx = result_index.unwrap_or(1).clamp(1, 15);
-    execute_plugin_load(
-        &query,
-        label.as_deref(),
-        dev_id.as_deref(),
-        vendor.as_deref(),
-        idx,
-        &load_mode,
-        fallback,
-        delay,
-    )
-}
+// =========================================================================
+// Main Entry & Lock-Free Event Pipeline
+// =========================================================================
 
 pub fn run() {
-    let initial_config = load_or_create_config();
-    let open_manager_on_start = initial_config.items.is_empty();
+    let (initial_config, is_first_run) = load_or_create_config();
+    let bridge_installed_at_start =
+        bridge_script_target_path(initial_config.ableton_user_library.as_deref())
+            .map(|p| p.exists())
+            .unwrap_or(false);
+    let open_settings_on_start = is_first_run || !bridge_installed_at_start;
+    let open_layout_on_start = !open_settings_on_start && initial_config.items.is_empty();
 
-    let shared = Arc::new(Mutex::new(SharedState {
-        config: initial_config,
-        mouse_x: 500.0,
-        mouse_y: 500.0,
-        alt_pressed: false,
-        shift_pressed: false,
-        esc_is_down: false,
-        esc_press_seq: 0,
-        esc_hold_fired: false,
-        plugin_mru_stack: Vec::new(),
-        recently_closed_hwnds: HashMap::new(),
-        last_close_action: None,
-        middle_down_pos: None,
-        middle_down_time: None,
-        right_down_pos: None,
-        right_down_time: None,
-    }));
+    let atomics = Arc::new(HookAtomics::new(&initial_config));
+    let mru = Arc::new(Mutex::new(MruState::default()));
 
-    let shared_for_listener = Arc::clone(&shared);
-    #[cfg(windows)]
-    let shared_for_mru = Arc::clone(&shared);
+    let state = Arc::new(AppState {
+        config: Mutex::new(initial_config),
+        catalog_cache: Mutex::new(None),
+        atomics: Arc::clone(&atomics),
+        mru: Arc::clone(&mru),
+    });
+
+    let state_for_win = Arc::clone(&state);
+    let state_for_setup = Arc::clone(&state);
 
     tauri::Builder::default()
-        .manage(shared)
+        .manage(state)
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_config,
+            set_editing_mode,
             get_bridge_status,
             install_ableton_bridge,
             refresh_bridge_cache,
+            search_catalog,
             hide_menu,
             hide_settings,
             open_settings,
+            open_layout_mode,
             open_config_dir,
-            load_plugin,
-            test_load_plugin,
-            scan_installed_plugins,
-            scan_ableton_collections
+            load_plugin
         ])
-        .on_window_event(|window, event| {
-            if window.label() == "settings" {
+        .on_window_event(move |window, event| {
+            let label = window.label();
+            if label == "settings" {
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
+                    state_for_win
+                        .atomics
+                        .settings_visible
+                        .store(false, Ordering::Relaxed);
                     let _ = window.hide();
+                }
+            } else if label == "radial" {
+                if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) = event {
+                    if state_for_win.atomics.editing_mode.load(Ordering::Relaxed) {
+                        let dropped: Vec<(String, String)> = paths
+                            .iter()
+                            .filter_map(|p| {
+                                classify_and_clean_ableton_file(&p.to_string_lossy())
+                            })
+                            .collect();
+                        if !dropped.is_empty() {
+                            let _ = window.emit("files-dropped", dropped);
+                        }
+                    }
                 }
             }
         })
         .setup(move |app| {
-            let manage_i =
-                MenuItem::with_id(app, "manage", "플러그인 관리 / 설정", true, None::<&str>)?;
+            let layout_i =
+                MenuItem::with_id(app, "layout", "배치 모드", true, None::<&str>)?;
+            let settings_i =
+                MenuItem::with_id(app, "settings", "설정", true, None::<&str>)?;
             let folder_i =
-                MenuItem::with_id(app, "folder", "설정 폴더 열기", true, None::<&str>)?;
-            let reload_i =
-                MenuItem::with_id(app, "reload", "config.json 다시 불러오기", true, None::<&str>)?;
+                MenuItem::with_id(app, "folder", "설정 폴더", true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;
             let quit_i = MenuItem::with_id(app, "quit", "종료", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&manage_i, &folder_i, &reload_i, &sep, &quit_i])?;
+            let menu = Menu::with_items(app, &[&layout_i, &settings_i, &folder_i, &sep, &quit_i])?;
 
             let tray_icon = Image::from_bytes(include_bytes!("../icons/tray.png"))
                 .expect("failed to load BBB tray icon");
+
+            let atomics_tray_click = Arc::clone(&state_for_setup.atomics);
+            let atomics_tray_menu = Arc::clone(&state_for_setup.atomics);
 
             let _tray = TrayIconBuilder::with_id("bbb-tray")
                 .icon(tray_icon)
                 .menu(&menu)
                 .tooltip("BBB Extension")
                 .show_menu_on_left_click(false)
-                .on_tray_icon_event(|tray, event| {
+                .on_tray_icon_event(move |tray, event| {
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
                         ..
                     } = event
                     {
-                        open_settings_window(tray.app_handle());
+                        show_radial_layout_mode(tray.app_handle(), &atomics_tray_click);
                     }
                 })
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "manage" => open_settings_window(app),
+                .on_menu_event(move |app, event| match event.id.as_ref() {
+                    "layout" => show_radial_layout_mode(app, &atomics_tray_menu),
+                    "settings" => open_settings_window(app, &atomics_tray_menu),
                     "folder" => open_config_dir(),
                     "quit" => app.exit(0),
-                    "reload" => {
-                        let new_cfg = load_or_create_config();
-                        if let Some(state) = app.try_state::<Arc<Mutex<SharedState>>>() {
-                            state.lock().unwrap().config = new_cfg.clone();
-                        }
-                        let _ = app.emit("config-updated", new_cfg);
-                    }
                     _ => {}
                 })
                 .build(app)?;
 
-            if open_manager_on_start {
-                open_settings_window(app.handle());
+            if open_settings_on_start {
+                open_settings_window(app.handle(), &state_for_setup.atomics);
+            } else if open_layout_on_start {
+                show_radial_layout_mode(app.handle(), &state_for_setup.atomics);
             }
 
-            // Lightweight MRU plugin window tracker thread (100ms interval on Windows)
+            // 1. Background MRU plugin tracker (Windows): EnumWindows runs OUTSIDE all locks
             #[cfg(windows)]
             {
-                let mru_state = Arc::clone(&shared_for_mru);
+                let mru_arc = Arc::clone(&state_for_setup.mru);
+                let atomics_mru = Arc::clone(&state_for_setup.atomics);
                 thread::spawn(move || loop {
-                    {
-                        let mut st = mru_state.lock().unwrap();
-                        if st.config.esc_closes_plugin || st.config.close_all_shortcut != "disabled"
-                        {
-                            sync_plugin_mru_stack(&mut st, true);
-                        }
+                    let enabled = atomics_mru.esc_closes_plugin.load(Ordering::Relaxed)
+                        || atomics_mru.close_all_mode.load(Ordering::Relaxed) != 2;
+                    if enabled && is_ableton_active() {
+                        let (open_z, fg) = enumerate_ableton_plugin_hwnds();
+                        let mut mru = mru_arc.lock().unwrap();
+                        apply_mru_snapshot(&mut mru, &open_z, fg, true);
                     }
-                    thread::sleep(Duration::from_millis(100));
+                    thread::sleep(Duration::from_millis(150));
                 });
             }
 
-            let app_handle = app.handle().clone();
+            // 2. Action Worker Thread (handles OS window actions completely off the hook thread!)
+            let (tx, rx) = mpsc::channel::<HookAction>();
+            let app_worker = app.handle().clone();
+            let atomics_worker = Arc::clone(&state_for_setup.atomics);
+            let mru_worker = Arc::clone(&state_for_setup.mru);
+
             thread::spawn(move || {
-                let _ = listen(move |event: Event| {
-                    let mut st = shared_for_listener.lock().unwrap();
-                    match event.event_type {
-                        EventType::MouseMove { x, y } => {
-                            st.mouse_x = x;
-                            st.mouse_y = y;
-                        }
-                        EventType::KeyPress(RdevKey::Alt) | EventType::KeyPress(RdevKey::AltGr) => {
-                            st.alt_pressed = true;
-                        }
-                        EventType::KeyRelease(RdevKey::Alt)
-                        | EventType::KeyRelease(RdevKey::AltGr) => {
-                            st.alt_pressed = false;
-                        }
-                        EventType::KeyPress(RdevKey::ShiftLeft)
-                        | EventType::KeyPress(RdevKey::ShiftRight) => {
-                            st.shift_pressed = true;
-                        }
-                        EventType::KeyRelease(RdevKey::ShiftLeft)
-                        | EventType::KeyRelease(RdevKey::ShiftRight) => {
-                            st.shift_pressed = false;
-                        }
-                        EventType::KeyPress(RdevKey::Escape) => {
-                            // Ignore OS auto-repeat while Escape is held down
-                            if st.esc_is_down {
-                                return;
+                while let Ok(action) = rx.recv() {
+                    match action {
+                        HookAction::ToggleRadial { x, y } => {
+                            if atomics_worker.radial_visible.load(Ordering::Relaxed) {
+                                hide_radial_window(&app_worker, &atomics_worker);
+                            } else if is_ableton_active() {
+                                thread::sleep(Duration::from_millis(20));
+                                show_radial_at_cursor(&app_worker, &atomics_worker, x, y);
                             }
-                            st.esc_is_down = true;
-                            st.esc_press_seq = st.esc_press_seq.wrapping_add(1);
-                            st.esc_hold_fired = false;
-
-                            // Always close BBB Extension windows first
-                            if let Some(win) = app_handle.get_webview_window("radial") {
-                                if win.is_visible().unwrap_or(false) {
-                                    let _ = win.hide();
-                                    st.esc_hold_fired = true;
-                                    return;
+                        }
+                        HookAction::EscPressed { shift, seq } => {
+                            if atomics_worker.radial_visible.load(Ordering::Relaxed) {
+                                if atomics_worker.editing_mode.load(Ordering::Relaxed) {
+                                    // Let WebView handle Esc in Layout Mode (cancel drag/search first)
+                                    let _ = app_worker.emit("radial-esc", ());
+                                } else {
+                                    hide_radial_window(&app_worker, &atomics_worker);
                                 }
+                                atomics_worker.esc_hold_fired.store(true, Ordering::Relaxed);
+                                continue;
                             }
-                            if let Some(win) = app_handle.get_webview_window("settings") {
-                                if win.is_visible().unwrap_or(false)
-                                    && win.is_focused().unwrap_or(false)
-                                {
-                                    let _ = win.hide();
-                                    st.esc_hold_fired = true;
-                                    return;
+                            if atomics_worker.settings_visible.load(Ordering::Relaxed) {
+                                if let Some(win) = app_worker.get_webview_window("settings") {
+                                    if win.is_focused().unwrap_or(false) {
+                                        let _ = win.hide();
+                                        atomics_worker
+                                            .settings_visible
+                                            .store(false, Ordering::Relaxed);
+                                        atomics_worker
+                                            .esc_hold_fired
+                                            .store(true, Ordering::Relaxed);
+                                        continue;
+                                    }
                                 }
                             }
 
-                            let close_all_mode = st.config.close_all_shortcut.clone();
-                            let esc_enabled = st.config.esc_closes_plugin;
-                            let shift_down = st.shift_pressed || is_shift_physically_down();
-                            let seq = st.esc_press_seq;
+                            let cam = atomics_worker.close_all_mode.load(Ordering::Relaxed);
+                            let esc_on = atomics_worker.esc_closes_plugin.load(Ordering::Relaxed);
+                            let shift_now = shift || is_shift_physically_down();
 
-                            // Mode 1: Shift + Esc closes all open plugin windows immediately
-                            if close_all_mode == "shift_esc" && shift_down {
-                                st.esc_hold_fired = true;
-                                drop(st);
-                                let s = Arc::clone(&shared_for_listener);
-                                thread::spawn(move || {
-                                    let _ = close_all_plugin_windows(&s);
-                                });
-                                return;
-                            }
-
-                            // Mode 2: Hold Esc (400ms) closes all; short tap closes top 1 on KeyRelease
-                            if close_all_mode == "hold_esc" {
-                                drop(st);
-                                let s = Arc::clone(&shared_for_listener);
+                            if cam == 0 && shift_now {
+                                atomics_worker.esc_hold_fired.store(true, Ordering::Relaxed);
+                                let _ = close_all_plugin_windows(&mru_worker);
+                            } else if cam == 1 {
+                                let a = Arc::clone(&atomics_worker);
+                                let m = Arc::clone(&mru_worker);
                                 thread::spawn(move || {
                                     thread::sleep(Duration::from_millis(400));
-                                    let should_fire = {
-                                        let mut guard = s.lock().unwrap();
-                                        if guard.esc_is_down
-                                            && guard.esc_press_seq == seq
-                                            && !guard.esc_hold_fired
-                                        {
-                                            guard.esc_hold_fired = true;
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    };
-                                    if should_fire {
-                                        let _ = close_all_plugin_windows(&s);
+                                    if a.esc_is_down.load(Ordering::Relaxed)
+                                        && a.esc_press_seq.load(Ordering::Relaxed) == seq
+                                        && !a.esc_hold_fired.swap(true, Ordering::Relaxed)
+                                    {
+                                        let _ = close_all_plugin_windows(&m);
                                     }
                                 });
-                                return;
-                            }
-
-                            // Default: immediate MRU 1-by-1 close on Esc KeyPress
-                            if esc_enabled {
-                                drop(st);
-                                let s = Arc::clone(&shared_for_listener);
-                                thread::spawn(move || {
-                                    let _ = close_top_plugin_window_mru(&s);
-                                });
+                            } else if esc_on {
+                                let _ = close_top_plugin_window_mru(&mru_worker);
                             }
                         }
-                        EventType::KeyRelease(RdevKey::Escape) => {
-                            let was_down = st.esc_is_down;
-                            let hold_fired = st.esc_hold_fired;
-                            let close_all_mode = st.config.close_all_shortcut.clone();
-                            let esc_enabled = st.config.esc_closes_plugin;
-                            st.esc_is_down = false;
-                            st.esc_hold_fired = false;
-
-                            if was_down && !hold_fired && close_all_mode == "hold_esc" && esc_enabled
-                            {
-                                drop(st);
-                                let s = Arc::clone(&shared_for_listener);
-                                thread::spawn(move || {
-                                    let _ = close_top_plugin_window_mru(&s);
-                                });
+                        HookAction::EscReleased { hold_fired } => {
+                            let cam = atomics_worker.close_all_mode.load(Ordering::Relaxed);
+                            let esc_on = atomics_worker.esc_closes_plugin.load(Ordering::Relaxed);
+                            if !hold_fired && cam == 1 && esc_on {
+                                let _ = close_top_plugin_window_mru(&mru_worker);
                             }
                         }
-                        EventType::ButtonPress(Button::Middle) => {
-                            st.middle_down_pos = Some((st.mouse_x, st.mouse_y));
-                            st.middle_down_time = Some(Instant::now());
-                        }
-                        EventType::ButtonRelease(Button::Middle) => {
-                            let down_pos = st.middle_down_pos.take();
-                            let down_time = st.middle_down_time.take();
-                            if st.config.trigger == "middle_click" {
-                                if let (Some((dx, dy)), Some(t)) = (down_pos, down_time) {
-                                    let (x, y) = (st.mouse_x, st.mouse_y);
-                                    let dist = ((x - dx).powi(2) + (y - dy).powi(2)).sqrt();
-                                    let elapsed_ms = t.elapsed().as_millis();
-                                    if dist <= 10.0 && elapsed_ms <= 350 {
-                                        drop(st);
-                                        if let Some(win) = app_handle.get_webview_window("radial") {
-                                            if win.is_visible().unwrap_or(false) {
-                                                let _ = win.hide();
-                                                return;
-                                            }
-                                        }
-                                        if is_ableton_active() {
-                                            let handle = app_handle.clone();
-                                            thread::spawn(move || {
-                                                thread::sleep(Duration::from_millis(30));
-                                                show_radial_at_cursor(&handle, x, y);
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        EventType::ButtonPress(Button::Right) => {
-                            if st.alt_pressed {
-                                st.right_down_pos = Some((st.mouse_x, st.mouse_y));
-                                st.right_down_time = Some(Instant::now());
-                            }
-                        }
-                        EventType::ButtonRelease(Button::Right) => {
-                            let down_pos = st.right_down_pos.take();
-                            let down_time = st.right_down_time.take();
-                            if st.config.trigger == "alt_right_click" && st.alt_pressed {
-                                if let (Some((dx, dy)), Some(t)) = (down_pos, down_time) {
-                                    let (x, y) = (st.mouse_x, st.mouse_y);
-                                    let dist = ((x - dx).powi(2) + (y - dy).powi(2)).sqrt();
-                                    if dist <= 10.0 && t.elapsed().as_millis() <= 400 {
-                                        drop(st);
-                                        if is_ableton_active() {
-                                            let handle = app_handle.clone();
-                                            thread::spawn(move || {
-                                                thread::sleep(Duration::from_millis(30));
-                                                show_radial_at_cursor(&handle, x, y);
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
                     }
+                }
+            });
+
+            // 3. Pure Lock-Free OS Global Input Hook (NEVER locks a Mutex, NEVER calls slow Win32 APIs!)
+            let atomics_hook = Arc::clone(&state_for_setup.atomics);
+            thread::spawn(move || {
+                let _ = listen(move |event: Event| match event.event_type {
+                    EventType::MouseMove { x, y } => {
+                        atomics_hook.mouse_x.store(x.round() as i64, Ordering::Relaxed);
+                        atomics_hook.mouse_y.store(y.round() as i64, Ordering::Relaxed);
+                    }
+                    EventType::KeyPress(RdevKey::Alt) | EventType::KeyPress(RdevKey::AltGr) => {
+                        atomics_hook.alt_pressed.store(true, Ordering::Relaxed);
+                    }
+                    EventType::KeyRelease(RdevKey::Alt) | EventType::KeyRelease(RdevKey::AltGr) => {
+                        atomics_hook.alt_pressed.store(false, Ordering::Relaxed);
+                    }
+                    EventType::KeyPress(RdevKey::ShiftLeft)
+                    | EventType::KeyPress(RdevKey::ShiftRight) => {
+                        atomics_hook.shift_pressed.store(true, Ordering::Relaxed);
+                    }
+                    EventType::KeyRelease(RdevKey::ShiftLeft)
+                    | EventType::KeyRelease(RdevKey::ShiftRight) => {
+                        atomics_hook.shift_pressed.store(false, Ordering::Relaxed);
+                    }
+                    EventType::KeyPress(RdevKey::Escape) => {
+                        if atomics_hook.esc_is_down.swap(true, Ordering::Relaxed) {
+                            return; // Ignore OS auto-repeat
+                        }
+                        let seq = atomics_hook
+                            .esc_press_seq
+                            .fetch_add(1, Ordering::Relaxed)
+                            .wrapping_add(1);
+                        atomics_hook.esc_hold_fired.store(false, Ordering::Relaxed);
+                        let shift = atomics_hook.shift_pressed.load(Ordering::Relaxed);
+                        let _ = tx.send(HookAction::EscPressed { shift, seq });
+                    }
+                    EventType::KeyRelease(RdevKey::Escape) => {
+                        if !atomics_hook.esc_is_down.swap(false, Ordering::Relaxed) {
+                            return;
+                        }
+                        let hold_fired = atomics_hook.esc_hold_fired.swap(false, Ordering::Relaxed);
+                        let _ = tx.send(HookAction::EscReleased { hold_fired });
+                    }
+                    EventType::ButtonPress(Button::Middle) => {
+                        let x = atomics_hook.mouse_x.load(Ordering::Relaxed);
+                        let y = atomics_hook.mouse_y.load(Ordering::Relaxed);
+                        atomics_hook.mid_down_x.store(x, Ordering::Relaxed);
+                        atomics_hook.mid_down_y.store(y, Ordering::Relaxed);
+                        atomics_hook
+                            .mid_down_ms
+                            .store(atomics_hook.elapsed_ms(), Ordering::Relaxed);
+                        atomics_hook.mid_down_active.store(true, Ordering::Relaxed);
+                    }
+                    EventType::ButtonRelease(Button::Middle) => {
+                        if !atomics_hook.mid_down_active.swap(false, Ordering::Relaxed) {
+                            return;
+                        }
+                        if atomics_hook.trigger_mode.load(Ordering::Relaxed) != 0 {
+                            return;
+                        }
+                        let dx = (atomics_hook.mouse_x.load(Ordering::Relaxed)
+                            - atomics_hook.mid_down_x.load(Ordering::Relaxed))
+                            as f64;
+                        let dy = (atomics_hook.mouse_y.load(Ordering::Relaxed)
+                            - atomics_hook.mid_down_y.load(Ordering::Relaxed))
+                            as f64;
+                        let dt = atomics_hook
+                            .elapsed_ms()
+                            .saturating_sub(atomics_hook.mid_down_ms.load(Ordering::Relaxed));
+                        if (dx * dx + dy * dy).sqrt() <= 10.0 && dt <= 350 {
+                            let x = atomics_hook.mouse_x.load(Ordering::Relaxed) as f64;
+                            let y = atomics_hook.mouse_y.load(Ordering::Relaxed) as f64;
+                            let _ = tx.send(HookAction::ToggleRadial { x, y });
+                        }
+                    }
+                    EventType::ButtonPress(Button::Right) => {
+                        if atomics_hook.alt_pressed.load(Ordering::Relaxed) {
+                            let x = atomics_hook.mouse_x.load(Ordering::Relaxed);
+                            let y = atomics_hook.mouse_y.load(Ordering::Relaxed);
+                            atomics_hook.right_down_x.store(x, Ordering::Relaxed);
+                            atomics_hook.right_down_y.store(y, Ordering::Relaxed);
+                            atomics_hook
+                                .right_down_ms
+                                .store(atomics_hook.elapsed_ms(), Ordering::Relaxed);
+                            atomics_hook.right_down_active.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    EventType::ButtonRelease(Button::Right) => {
+                        if !atomics_hook.right_down_active.swap(false, Ordering::Relaxed) {
+                            return;
+                        }
+                        if atomics_hook.trigger_mode.load(Ordering::Relaxed) != 1
+                            || !atomics_hook.alt_pressed.load(Ordering::Relaxed)
+                        {
+                            return;
+                        }
+                        let dx = (atomics_hook.mouse_x.load(Ordering::Relaxed)
+                            - atomics_hook.right_down_x.load(Ordering::Relaxed))
+                            as f64;
+                        let dy = (atomics_hook.mouse_y.load(Ordering::Relaxed)
+                            - atomics_hook.right_down_y.load(Ordering::Relaxed))
+                            as f64;
+                        let dt = atomics_hook
+                            .elapsed_ms()
+                            .saturating_sub(atomics_hook.right_down_ms.load(Ordering::Relaxed));
+                        if (dx * dx + dy * dy).sqrt() <= 10.0 && dt <= 400 {
+                            let x = atomics_hook.mouse_x.load(Ordering::Relaxed) as f64;
+                            let y = atomics_hook.mouse_y.load(Ordering::Relaxed) as f64;
+                            let _ = tx.send(HookAction::ToggleRadial { x, y });
+                        }
+                    }
+                    _ => {}
                 });
             });
 
