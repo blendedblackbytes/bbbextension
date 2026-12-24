@@ -2064,7 +2064,7 @@ async fn search_catalog(
                 .then_with(|| a.1.name.len().cmp(&b.1.name.len()))
                 .then_with(|| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()))
         });
-        Ok(results.into_iter().take(40).map(|(_, it)| it).collect())
+        results.into_iter().take(40).map(|(_, it)| it).collect()
     })
     .await
     .map_err(|e| e.to_string())
