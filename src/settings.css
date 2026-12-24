@@ -740,3 +740,95 @@ button {
 ::-webkit-scrollbar { width: 6px; }
 ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.14); border-radius: 999px; }
 ::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.28); }
+
+
+/* Bridge Status Pill & Setup Card */
+.bridge-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+}
+.bridge-pill:hover { border-color: #71717a; }
+.bridge-pill .status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #71717a;
+}
+.bridge-pill.connected {
+  border-color: rgba(74, 222, 128, 0.45);
+  background: rgba(74, 222, 128, 0.1);
+  color: #86efac;
+}
+.bridge-pill.connected .status-dot { background: #4ade80; box-shadow: 0 0 6px #4ade80; }
+.bridge-pill.pending {
+  border-color: rgba(250, 204, 21, 0.45);
+  background: rgba(250, 204, 21, 0.1);
+  color: #fde047;
+}
+.bridge-pill.pending .status-dot { background: #facc15; }
+.bridge-pill.disconnected {
+  border-color: rgba(251, 146, 60, 0.45);
+  background: rgba(251, 146, 60, 0.1);
+  color: #fdba74;
+}
+.bridge-pill.disconnected .status-dot { background: #fb923c; }
+
+.icon-pill-btn.accent {
+  border-color: rgba(96, 165, 250, 0.45);
+  color: #93c5fd;
+}
+.icon-pill-btn.accent:hover {
+  background: rgba(96, 165, 250, 0.16);
+  border-color: #60a5fa;
+  color: #ffffff;
+}
+
+.tab-body.scroll-y {
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.bridge-card {
+  border-color: rgba(255, 255, 255, 0.14);
+  background: #1c1c22;
+}
+
+.badge-state {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #27272e;
+  color: var(--muted);
+}
+.badge-state.ok { background: rgba(74, 222, 128, 0.15); color: #4ade80; }
+.badge-state.warn { background: rgba(250, 204, 21, 0.15); color: #facc15; }
+
+.bridge-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.bridge-steps {
+  margin-top: 4px;
+  padding-left: 16px;
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.55;
+}
+.bridge-steps code {
+  background: #121215;
+  padding: 1px 4px;
+  border-radius: 4px;
+  color: #e4e4e7;
+}

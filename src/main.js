@@ -34,7 +34,6 @@ function describeArcSlice(cx, cy, rIn, rOut, startAngle, endAngle) {
 }
 
 function describeFullDonut(cx, cy, rIn, rOut) {
-  // Two 180-degree arcs for outer circle + two 180-degree arcs for inner cutout (even-odd)
   return [
     `M ${cx} ${cy - rOut}`,
     `A ${rOut} ${rOut} 0 1 0 ${cx} ${cy + rOut}`,
@@ -67,13 +66,22 @@ function clearPreview() {
   centerHub.classList.remove("previewing");
 }
 
+function invokeLoadItem(item) {
+  invoke("load_plugin", {
+    query: item.search_query,
+    label: item.label || item.search_query,
+    devId: item.dev_id || null,
+    vendor: item.vendor || null,
+    resultIndex: item.result_index || 1,
+  });
+}
+
 function renderMenu(items) {
   svg.innerHTML = "";
   clearPreview();
 
   const count = items ? items.length : 0;
 
-  // Empty state: prompt to register first plugin
   if (count === 0) {
     const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
     g.setAttribute("class", "slice empty-slice");
@@ -106,7 +114,6 @@ function renderMenu(items) {
     return;
   }
 
-  // Single item: full ring
   if (count === 1) {
     const item = items[0];
     const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
@@ -132,21 +139,15 @@ function renderMenu(items) {
     text.textContent = truncateLabel(item.label, 16);
     g.appendChild(text);
 
-    const sub = item.result_index > 1 ? `#${item.result_index} 결과` : "";
+    const sub = item.vendor || (item.result_index > 1 ? `#${item.result_index} 결과` : "");
     g.addEventListener("mouseenter", () => showPreview(item.label, sub));
     g.addEventListener("mouseleave", clearPreview);
-    g.addEventListener("click", () => {
-      invoke("load_plugin", {
-        query: item.search_query,
-        resultIndex: item.result_index || 1,
-      });
-    });
+    g.addEventListener("click", () => invokeLoadItem(item));
 
     svg.appendChild(g);
     return;
   }
 
-  // 2..12 items: dynamically divided equally
   const step = 360 / count;
   const gap = count >= 10 ? 1.5 : 2.0;
   const fontSize = count >= 10 ? 10.5 : count >= 7 ? 11.5 : 12.5;
@@ -154,7 +155,6 @@ function renderMenu(items) {
   const textRadius = count >= 9 ? (R_INNER + R_OUTER) / 2 + 2 : (R_INNER + R_OUTER) / 2 - 4;
 
   items.forEach((item, idx) => {
-    // Center first slice cleanly at 12 o'clock (-step/2 offset)
     const offset = -step / 2;
     const startAngle = offset + idx * step + gap / 2;
     const endAngle = offset + (idx + 1) * step - gap / 2;
@@ -184,15 +184,10 @@ function renderMenu(items) {
     text.textContent = truncateLabel(item.label, maxChars);
     g.appendChild(text);
 
-    const sub = item.result_index > 1 ? `#${item.result_index} 결과` : "";
+    const sub = item.vendor || (item.result_index > 1 ? `#${item.result_index} 결과` : "");
     g.addEventListener("mouseenter", () => showPreview(item.label, sub));
     g.addEventListener("mouseleave", clearPreview);
-    g.addEventListener("click", () => {
-      invoke("load_plugin", {
-        query: item.search_query,
-        resultIndex: item.result_index || 1,
-      });
-    });
+    g.addEventListener("click", () => invokeLoadItem(item));
 
     svg.appendChild(g);
   });

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
+use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -16,6 +17,8 @@ use tauri::{
 };
 
 pub const MAX_ITEMS: usize = 12;
+const BRIDGE_ADDR: &str = "127.0.0.1:41955";
+const BRIDGE_SCRIPT_PY: &str = include_str!("../bridge/BBB_Bridge/__init__.py");
 
 const ABLETON_COLOR_HEX: [&str; 7] = [
     "#f87171", // 0 Red (XMP 1)
@@ -35,6 +38,14 @@ fn default_result_index() -> u32 {
     1
 }
 
+fn default_load_mode() -> String {
+    "bridge".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginItem {
     pub label: String,
@@ -42,6 +53,10 @@ pub struct PluginItem {
     #[serde(default = "default_result_index")]
     pub result_index: u32,
     pub color: Option<String>,
+    #[serde(default)]
+    pub dev_id: Option<String>,
+    #[serde(default)]
+    pub vendor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +64,10 @@ pub struct AppConfig {
     pub trigger: String, // "middle_click" | "alt_right_click"
     pub esc_closes_plugin: bool,
     pub search_delay_ms: u64,
+    #[serde(default = "default_load_mode")]
+    pub load_mode: String, // "bridge" | "macro"
+    #[serde(default = "default_true")]
+    pub fallback_to_macro: bool,
     #[serde(default)]
     pub ableton_user_library: Option<String>,
     pub items: Vec<PluginItem>,
@@ -60,10 +79,29 @@ impl Default for AppConfig {
             trigger: "middle_click".to_string(),
             esc_closes_plugin: true,
             search_delay_ms: 350,
+            load_mode: "bridge".to_string(),
+            fallback_to_macro: true,
             ableton_user_library: None,
             items: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BridgeStatus {
+    pub installed: bool,
+    pub up_to_date: bool,
+    pub script_path: Option<String>,
+    pub connected: bool,
+    pub live_version: Option<String>,
+    pub bridge_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LoadOutcome {
+    pub ok: bool,
+    pub method: String, // "bridge" | "macro" | "none"
+    pub message: String,
 }
 
 #[derive(Debug, Clone)]
@@ -80,6 +118,7 @@ pub struct ScannedPlugin {
     pub name: String,
     pub vendor: String,
     pub format: String,
+    pub dev_id: Option<String>,
     pub color_index: Option<u8>,
     pub color_hex: Option<String>,
     pub collection_name: Option<String>,
@@ -91,6 +130,7 @@ pub struct AbletonTaggedItem {
     pub name: String,
     pub search_query: String,
     pub vendor: Option<String>,
+    pub dev_id: Option<String>,
     pub kind: String,
     pub color_index: u8,
     pub color_hex: String,
@@ -153,12 +193,156 @@ fn load_or_create_config() -> AppConfig {
                     item.result_index = 1;
                 }
             }
+            if cfg.load_mode != "bridge" && cfg.load_mode != "macro" {
+                cfg.load_mode = "bridge".to_string();
+            }
             return cfg;
         }
     }
     let default_cfg = AppConfig::default();
     let _ = save_config_to_disk(&default_cfg);
     default_cfg
+}
+
+// =========================================================================
+// Ableton Bridge UDP Client & Remote Script Installer
+// =========================================================================
+
+fn bridge_udp_request(
+    payload: &serde_json::Value,
+    timeout_ms: u64,
+) -> Result<serde_json::Value, String> {
+    let sock = UdpSocket::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    sock.set_read_timeout(Some(Duration::from_millis(timeout_ms)))
+        .map_err(|e| e.to_string())?;
+    sock.set_write_timeout(Some(Duration::from_millis(250)))
+        .map_err(|e| e.to_string())?;
+
+    let bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+    sock.send_to(&bytes, BRIDGE_ADDR)
+        .map_err(|e| e.to_string())?;
+
+    let mut buf = [0u8; 65535];
+    let (n, _) = sock.recv_from(&mut buf).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&buf[..n]).map_err(|e| e.to_string())
+}
+
+fn bridge_script_target_path(custom_user_library: Option<&str>) -> Option<PathBuf> {
+    find_ableton_user_library(custom_user_library).map(|lib| {
+        lib.join("Remote Scripts")
+            .join("BBB_Bridge")
+            .join("__init__.py")
+    })
+}
+
+fn compute_bridge_status(custom_user_library: Option<&str>) -> BridgeStatus {
+    let target = bridge_script_target_path(custom_user_library);
+    let (installed, up_to_date) = match &target {
+        Some(p) if p.exists() => {
+            let matches = fs::read_to_string(p)
+                .map(|existing| existing == BRIDGE_SCRIPT_PY)
+                .unwrap_or(false);
+            (true, matches)
+        }
+        _ => (false, false),
+    };
+
+    let ping_payload = serde_json::json!({ "cmd": "ping" });
+    match bridge_udp_request(&ping_payload, 220) {
+        Ok(resp) if resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) => BridgeStatus {
+            installed,
+            up_to_date,
+            script_path: target.map(|p| p.to_string_lossy().to_string()),
+            connected: true,
+            live_version: resp
+                .get("live_version")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            bridge_version: resp
+                .get("bridge_version")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+        },
+        _ => BridgeStatus {
+            installed,
+            up_to_date,
+            script_path: target.map(|p| p.to_string_lossy().to_string()),
+            connected: false,
+            live_version: None,
+            bridge_version: None,
+        },
+    }
+}
+
+fn execute_plugin_load(
+    query: &str,
+    label: Option<&str>,
+    dev_id: Option<&str>,
+    vendor: Option<&str>,
+    result_index: u32,
+    load_mode: &str,
+    fallback_to_macro: bool,
+    delay_ms: u64,
+) -> LoadOutcome {
+    if load_mode == "bridge" {
+        let payload = serde_json::json!({
+            "cmd": "load",
+            "query": query,
+            "label": label.unwrap_or(query),
+            "dev_id": dev_id.unwrap_or(""),
+            "vendor": vendor.unwrap_or(""),
+            "result_index": result_index,
+        });
+
+        match bridge_udp_request(&payload, 1500) {
+            Ok(resp) => {
+                if resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    let loaded = resp
+                        .get("loaded")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(query);
+                    let elapsed = resp
+                        .get("elapsed_ms")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    focus_ableton_main_window();
+                    return LoadOutcome {
+                        ok: true,
+                        method: "bridge".to_string(),
+                        message: format!("브릿지 로드 완료: {} ({}ms)", loaded, elapsed),
+                    };
+                }
+                let err_code = resp
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown");
+                if !fallback_to_macro {
+                    return LoadOutcome {
+                        ok: false,
+                        method: "bridge".to_string(),
+                        message: format!("브릿지에서 항목을 찾지 못했습니다 ({})", err_code),
+                    };
+                }
+            }
+            Err(_) => {
+                if !fallback_to_macro {
+                    return LoadOutcome {
+                        ok: false,
+                        method: "none".to_string(),
+                        message: "Ableton 브릿지가 연결되어 있지 않습니다.".to_string(),
+                    };
+                }
+            }
+        }
+    }
+
+    // Fallback or explicit macro mode (direct OS keyboard input, zero clipboard)
+    trigger_ableton_browser_load(query, delay_ms, result_index);
+    LoadOutcome {
+        ok: true,
+        method: "macro".to_string(),
+        message: format!("키보드 검색으로 로드 시도: {}", query),
+    }
 }
 
 // =========================================================================
@@ -321,7 +505,6 @@ fn trigger_ableton_browser_load(query: &str, delay_ms: u64, result_index: u32) {
     focus_ableton_main_window();
     thread::sleep(Duration::from_millis(95));
 
-    // Ctrl + F
     win_send_inputs(&[
         win_vk_input(VK_CONTROL, false),
         win_vk_input(0x46, false),
@@ -330,7 +513,6 @@ fn trigger_ableton_browser_load(query: &str, delay_ms: u64, result_index: u32) {
     ]);
     thread::sleep(Duration::from_millis(120));
 
-    // Ctrl + A then Backspace
     win_send_inputs(&[
         win_vk_input(VK_CONTROL, false),
         win_vk_input(0x41, false),
@@ -342,7 +524,6 @@ fn trigger_ableton_browser_load(query: &str, delay_ms: u64, result_index: u32) {
     win_send_inputs(&[win_vk_input(VK_BACK, false), win_vk_input(VK_BACK, true)]);
     thread::sleep(Duration::from_millis(40));
 
-    // Direct KEYEVENTF_UNICODE typing (zero clipboard, IME-safe)
     for unit in query.encode_utf16() {
         win_send_inputs(&[
             win_unicode_input(unit, false),
@@ -457,6 +638,8 @@ fn trigger_ableton_browser_load(query: &str, delay_ms: u64, result_index: u32) {
 fn is_ableton_active() -> bool {
     true
 }
+#[cfg(not(any(windows, target_os = "macos")))]
+fn focus_ableton_main_window() {}
 #[cfg(not(any(windows, target_os = "macos")))]
 fn close_ableton_plugin_window_if_focused() -> bool {
     false
@@ -578,7 +761,6 @@ fn load_ableton_plugins_db() -> (Option<PathBuf>, Vec<DbPluginRecord>) {
         None => return (None, Vec::new()),
     };
 
-    // 1. Try direct read-only connection first
     if let Ok(conn) = Connection::open_with_flags(
         &db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -590,7 +772,6 @@ fn load_ableton_plugins_db() -> (Option<PathBuf>, Vec<DbPluginRecord>) {
         }
     }
 
-    // 2. Fallback: copy DB (+ WAL/SHM if present) to temp dir so we never block Ableton Live
     let tmp_base = std::env::temp_dir().join("bbb_live_plugins_snapshot.db");
     if fs::copy(&db_path, &tmp_base).is_ok() {
         for suffix in ["-wal", "-shm"] {
@@ -1098,8 +1279,6 @@ fn extract_top_level_rdf_li_blocks(content: &str) -> Vec<&str> {
 }
 
 fn push_ableton_color_id(raw_id: u8, colors: &mut Vec<u8>) {
-    // Ableton Live XMP stores 1-based collection numbers:
-    // 1=Red(0), 2=Orange(1), 3=Yellow(2), 4=Green(3), 5=Blue(4), 6=Purple(5), 7=Grey(6)
     if (1..=7).contains(&raw_id) {
         let zero_based = raw_id - 1;
         if !colors.contains(&zero_based) {
@@ -1220,8 +1399,8 @@ fn build_ableton_collections_data(
 ) -> (
     AbletonCollectionsReport,
     Vec<DbPluginRecord>,
-    HashMap<String, Vec<u8>>, // dev_identifier(lower) -> colors
-    HashMap<String, Vec<u8>>, // clean_name(lower) -> colors
+    HashMap<String, Vec<u8>>,
+    HashMap<String, Vec<u8>>,
 ) {
     let (db_path_opt, db_plugins) = load_ableton_plugins_db();
 
@@ -1263,7 +1442,6 @@ fn build_ableton_collections_data(
             xmp_read += 1;
             let resource = extract_tag_value(&content, "ablFR:resource").unwrap_or_default();
 
-            // Case A: Single-plugin XMP (<ablFR:resource>plugin</ablFR:resource> + <ablFR:deviceId>)
             if resource.eq_ignore_ascii_case("plugin") || content.contains("<ablFR:deviceId>") {
                 if let Some(dev_id) = extract_tag_value(&content, "ablFR:deviceId") {
                     let colors = extract_colors_from_block(&content);
@@ -1290,6 +1468,7 @@ fn build_ableton_collections_data(
                                         name: rec.name.clone(),
                                         search_query: rec.name.clone(),
                                         vendor: Some(rec.vendor.clone()),
+                                        dev_id: Some(rec.dev_identifier.clone()),
                                         kind: rec.format.clone(),
                                         color_index: color_idx,
                                         color_hex: ABLETON_COLOR_HEX[color_idx as usize]
@@ -1303,7 +1482,6 @@ fn build_ableton_collections_data(
                 continue;
             }
 
-            // Case B: Folder XMP (<ablFR:items> containing <ablFR:filePath> + <ablFR:colors>)
             if content.contains("<ablFR:items>") {
                 let blocks = extract_top_level_rdf_li_blocks(&content);
                 for block in blocks {
@@ -1350,6 +1528,7 @@ fn build_ableton_collections_data(
                                 name: clean_name.clone(),
                                 search_query: clean_name.clone(),
                                 vendor: None,
+                                dev_id: None,
                                 kind: kind.clone(),
                                 color_index: color_idx,
                                 color_hex: ABLETON_COLOR_HEX[color_idx as usize].to_string(),
@@ -1361,7 +1540,6 @@ fn build_ableton_collections_data(
         }
     }
 
-    // Sort items within each color group: Plugins first, then Presets/Racks, alphabetically
     for g in &mut groups {
         g.items.sort_by(|a, b| {
             let a_is_plugin = a.vendor.is_some();
@@ -1415,6 +1593,7 @@ fn collect_plugins_in_dir_fs(
                         name: clean,
                         vendor,
                         format: format_label.to_string(),
+                        dev_id: None,
                         color_index: first_color,
                         color_hex: first_color.map(|c| ABLETON_COLOR_HEX[c as usize].to_string()),
                         collection_name: first_color
@@ -1446,7 +1625,6 @@ fn scan_installed_plugins(state: tauri::State<'_, Arc<Mutex<SharedState>>>) -> V
 
     let mut results: Vec<ScannedPlugin> = Vec::new();
 
-    // Primary: Ableton Live-plugins-1.db (exact Ableton browser names & vendors!)
     if !db_plugins.is_empty() {
         let has_any_enabled = db_plugins.iter().any(|p| p.enabled);
         let mut seen_names: HashMap<String, usize> = HashMap::new();
@@ -1471,6 +1649,7 @@ fn scan_installed_plugins(state: tauri::State<'_, Arc<Mutex<SharedState>>>) -> V
                 name: rec.name.clone(),
                 vendor: rec.vendor.clone(),
                 format: rec.format.clone(),
+                dev_id: Some(rec.dev_identifier.clone()),
                 color_index: first_color,
                 color_hex: first_color.map(|c| ABLETON_COLOR_HEX[c as usize].to_string()),
                 collection_name: first_color
@@ -1479,7 +1658,6 @@ fn scan_installed_plugins(state: tauri::State<'_, Arc<Mutex<SharedState>>>) -> V
             };
 
             if let Some(&existing_idx) = seen_names.get(&name_key) {
-                // Prefer VST3 over VST2 if same vendor+name exists twice
                 let existing_is_vst3 = results[existing_idx].format.starts_with("VST3");
                 let new_is_vst3 = item.format.starts_with("VST3");
                 if new_is_vst3 && !existing_is_vst3 {
@@ -1497,7 +1675,6 @@ fn scan_installed_plugins(state: tauri::State<'_, Arc<Mutex<SharedState>>>) -> V
         }
     }
 
-    // Fallback: Filesystem scan if Ableton DB wasn't found
     if results.is_empty() {
         let mut seen = HashSet::new();
         #[cfg(windows)]
@@ -1620,6 +1797,9 @@ fn save_config(
             item.result_index = 1;
         }
     }
+    if new_config.load_mode != "bridge" && new_config.load_mode != "macro" {
+        new_config.load_mode = "bridge".to_string();
+    }
     new_config.search_delay_ms = new_config.search_delay_ms.clamp(120, 1000);
     save_config_to_disk(&new_config)?;
     {
@@ -1628,6 +1808,38 @@ fn save_config(
     }
     let _ = app.emit("config-updated", new_config.clone());
     Ok(new_config)
+}
+
+#[tauri::command]
+fn get_bridge_status(state: tauri::State<'_, Arc<Mutex<SharedState>>>) -> BridgeStatus {
+    let custom_lib = state.lock().unwrap().config.ableton_user_library.clone();
+    compute_bridge_status(custom_lib.as_deref())
+}
+
+#[tauri::command]
+fn install_ableton_bridge(
+    state: tauri::State<'_, Arc<Mutex<SharedState>>>,
+) -> Result<BridgeStatus, String> {
+    let custom_lib = state.lock().unwrap().config.ableton_user_library.clone();
+    let target = bridge_script_target_path(custom_lib.as_deref()).ok_or_else(|| {
+        "Ableton User Library 폴더를 찾지 못했습니다. [동작 설정]에서 User Library 경로를 먼저 지정해 주세요."
+            .to_string()
+    })?;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("폴더 생성 실패: {}", e))?;
+    }
+    fs::write(&target, BRIDGE_SCRIPT_PY).map_err(|e| format!("스크립트 저장 실패: {}", e))?;
+    Ok(compute_bridge_status(custom_lib.as_deref()))
+}
+
+#[tauri::command]
+fn refresh_bridge_cache() -> Result<u64, String> {
+    let resp = bridge_udp_request(&serde_json::json!({ "cmd": "refresh_cache" }), 3000)?;
+    if resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+        Ok(resp.get("count").and_then(|v| v.as_u64()).unwrap_or(0))
+    } else {
+        Err("캐시 갱신 실패".to_string())
+    }
 }
 
 #[tauri::command]
@@ -1667,9 +1879,19 @@ fn load_plugin(
     app: AppHandle,
     state: tauri::State<'_, Arc<Mutex<SharedState>>>,
     query: String,
+    label: Option<String>,
+    dev_id: Option<String>,
+    vendor: Option<String>,
     result_index: Option<u32>,
 ) {
-    let delay = state.lock().unwrap().config.search_delay_ms;
+    let (delay, load_mode, fallback) = {
+        let st = state.lock().unwrap();
+        (
+            st.config.search_delay_ms,
+            st.config.load_mode.clone(),
+            st.config.fallback_to_macro,
+        )
+    };
     let idx = result_index.unwrap_or(1).clamp(1, 15);
 
     if let Some(win) = app.get_webview_window("radial") {
@@ -1677,8 +1899,47 @@ fn load_plugin(
     }
 
     thread::spawn(move || {
-        trigger_ableton_browser_load(&query, delay, idx);
+        let _ = execute_plugin_load(
+            &query,
+            label.as_deref(),
+            dev_id.as_deref(),
+            vendor.as_deref(),
+            idx,
+            &load_mode,
+            fallback,
+            delay,
+        );
     });
+}
+
+#[tauri::command]
+fn test_load_plugin(
+    state: tauri::State<'_, Arc<Mutex<SharedState>>>,
+    query: String,
+    label: Option<String>,
+    dev_id: Option<String>,
+    vendor: Option<String>,
+    result_index: Option<u32>,
+) -> LoadOutcome {
+    let (delay, load_mode, fallback) = {
+        let st = state.lock().unwrap();
+        (
+            st.config.search_delay_ms,
+            st.config.load_mode.clone(),
+            st.config.fallback_to_macro,
+        )
+    };
+    let idx = result_index.unwrap_or(1).clamp(1, 15);
+    execute_plugin_load(
+        &query,
+        label.as_deref(),
+        dev_id.as_deref(),
+        vendor.as_deref(),
+        idx,
+        &load_mode,
+        fallback,
+        delay,
+    )
 }
 
 pub fn run() {
@@ -1703,11 +1964,15 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_config,
+            get_bridge_status,
+            install_ableton_bridge,
+            refresh_bridge_cache,
             hide_menu,
             hide_settings,
             open_settings,
             open_config_dir,
             load_plugin,
+            test_load_plugin,
             scan_installed_plugins,
             scan_ableton_collections
         ])

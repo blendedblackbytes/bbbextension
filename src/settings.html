@@ -14,10 +14,14 @@
       </div>
       <div>
         <h1>BBB Extension</h1>
-        <p class="subtitle">Ableton Live Radial Menu & Workflow Utility v0.4.0</p>
+        <p class="subtitle">Ableton Live Radial Menu & Bridge Utility v0.5.0</p>
       </div>
     </div>
     <div class="topbar-actions">
+      <button id="bridge-status-pill" class="bridge-pill disconnected" title="클릭해서 Ableton 브릿지 설정 열기">
+        <span class="status-dot"></span>
+        <span id="bridge-status-text">브릿지 확인 중...</span>
+      </button>
       <span id="slot-counter" class="pill">0 / 12</span>
       <button id="btn-open-folder" class="btn-ghost" title="config.json 파일 공유용 폴더 열기">설정 폴더</button>
     </div>
@@ -53,8 +57,9 @@
             <span id="editor-clock-hint" class="hint"></span>
           </div>
           <div id="edit-only-controls" class="edit-controls" style="display:none;">
-            <button type="button" id="btn-rot-ccw" class="icon-pill-btn" title="반시계 방향으로 한 칸 이동">◀ 반시계</button>
-            <button type="button" id="btn-rot-cw" class="icon-pill-btn" title="시계 방향으로 한 칸 이동">시계 ▶</button>
+            <button type="button" id="btn-test-slot" class="icon-pill-btn accent" title="Ableton 현재 선택 트랙에 즉시 로드 테스트">테스트 로드</button>
+            <button type="button" id="btn-rot-ccw" class="icon-pill-btn" title="반시계 방향으로 한 칸 이동">◀</button>
+            <button type="button" id="btn-rot-cw" class="icon-pill-btn" title="시계 방향으로 한 칸 이동">▶</button>
             <button type="button" id="btn-del-slot" class="icon-pill-btn danger" title="이 슬롯 삭제">삭제</button>
           </div>
         </div>
@@ -66,7 +71,7 @@
               <input id="input-label" type="text" placeholder="예: Pro-Q 4, Oxford Inflator" />
             </div>
             <div class="field grow">
-              <label for="input-query">Ableton 브라우저 검색어 *</label>
+              <label for="input-query">Ableton 브라우저 이름 *</label>
               <input id="input-query" type="text" placeholder="예: Oxford Inflator, Serum 2" required />
             </div>
             <div class="field small">
@@ -91,12 +96,12 @@
       </div>
     </section>
 
-    <!-- Right Column: Company Scan (Ableton DB) / Ableton Color Tags / Preferences -->
+    <!-- Right Column: Company Scan (Ableton DB) / Ableton Color Tags / Bridge & Preferences -->
     <section class="panel right-panel">
       <div class="tabs">
         <button class="tab active" data-tab="scan">회사별 스캔</button>
         <button class="tab" data-tab="colors">컬러 태그</button>
-        <button class="tab" data-tab="prefs">동작 설정</button>
+        <button class="tab" data-tab="prefs">브릿지 · 설정</button>
       </div>
 
       <!-- Tab 1: Company-grouped Plugin Scanner (Ableton DB) -->
@@ -131,8 +136,40 @@
         </div>
       </div>
 
-      <!-- Tab 3: Preferences -->
-      <div id="tab-prefs" class="tab-body">
+      <!-- Tab 3: Bridge & Preferences -->
+      <div id="tab-prefs" class="tab-body scroll-y">
+        <div class="pref-item bridge-card">
+          <div class="row-between">
+            <label>Ableton 내부 브릿지 (BBB_Bridge)</label>
+            <span id="bridge-detail-badge" class="badge-state">확인 중</span>
+          </div>
+          <p id="bridge-detail-desc" class="pref-desc">
+            검색창을 열거나 타이핑하지 않고 Ableton 내부 API(<code>browser.load_item</code>)로 플러그인·프리셋을 즉시 로드합니다.
+          </p>
+          <div class="bridge-actions">
+            <button type="button" id="btn-install-bridge" class="btn-primary">브릿지 설치 / 업데이트</button>
+            <button type="button" id="btn-check-bridge" class="btn-secondary">연결 확인</button>
+            <button type="button" id="btn-refresh-bridge" class="btn-secondary" title="새 플러그인 설치 후 브릿지 캐시 갱신">캐시 갱신</button>
+          </div>
+          <ol class="bridge-steps">
+            <li>위 <b>브릿지 설치 / 업데이트</b> 클릭 (User Library\Remote Scripts에 자동 설치)</li>
+            <li>Ableton Live 재실행 → <b>환경설정 → Link, Tempo &amp; MIDI</b></li>
+            <li><b>Control Surface</b>에서 <code>BBB_Bridge</code> 선택 (Input / Output은 None)</li>
+          </ol>
+        </div>
+
+        <div class="pref-item">
+          <label for="pref-loadmode">플러그인 로드 방식</label>
+          <select id="pref-loadmode">
+            <option value="bridge">Ableton 브릿지 직접 로드 (권장 · 즉시 로드)</option>
+            <option value="macro">키보드 직접 입력 검색 (브릿지 미사용)</option>
+          </select>
+          <label class="checkbox-row" style="margin-top:4px;">
+            <input id="pref-fallback" type="checkbox" />
+            <span>브릿지 미연결 또는 미매칭 시 키보드 검색으로 자동 대체</span>
+          </label>
+        </div>
+
         <div class="pref-item">
           <label for="pref-trigger">원형 메뉴 호출 트리거</label>
           <select id="pref-trigger">
@@ -147,16 +184,14 @@
             <input id="pref-esc" type="checkbox" />
             <span><code>Esc</code> 키로 포커스된 플러그인 창 닫기</span>
           </label>
-          <p class="pref-desc">Ableton 메인 창은 유지하고, 열려 있는 VST/AU 플러그인 창만 닫습니다. (BBB Extension 창은 항상 Esc로 닫힙니다.)</p>
         </div>
 
         <div class="pref-item">
           <div class="range-head">
-            <label for="pref-delay">브라우저 검색 대기 시간</label>
+            <label for="pref-delay">키보드 대체 모드 검색 대기 시간</label>
             <span id="pref-delay-val" class="mono">350ms</span>
           </div>
           <input id="pref-delay" type="range" min="150" max="800" step="25" value="350" />
-          <p class="pref-desc">클립보드 없이 OS 직접 유니코드 입력으로 검색합니다. 검색까지만 되고 로드가 안 될 때 400~550ms로 늘려보세요.</p>
         </div>
 
         <div class="pref-item">
@@ -165,7 +200,6 @@
             <input id="pref-userlib" type="text" placeholder="비우면 기본 경로 자동 탐색" />
             <button id="btn-save-userlib" class="btn-secondary">저장</button>
           </div>
-          <p class="pref-desc">컬러 태그(.xmp)가 자동으로 안 잡힐 때 User Library 폴더 경로를 직접 입력하세요.</p>
         </div>
       </div>
     </section>
