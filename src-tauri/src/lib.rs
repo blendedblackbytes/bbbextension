@@ -959,23 +959,102 @@ fn extract_tag_value(block: &str, tag_name: &str) -> Option<String> {
     None
 }
 
+fn extract_top_level_rdf_li_blocks(content: &str) -> Vec<&str> {
+    let region = if let Some(s) = content.find("<ablFR:items>") {
+        let start = s + "<ablFR:items>".len();
+        if let Some(e) = content[start..].find("</ablFR:items>") {
+            &content[start..start + e]
+        } else {
+            &content[start..]
+        }
+    } else {
+        content
+    };
+
+    let bytes = region.as_bytes();
+    let n = bytes.len();
+    let mut blocks = Vec::new();
+    let mut depth: usize = 0;
+    let mut item_start: Option<usize> = None;
+    let mut i: usize = 0;
+
+    while i < n {
+        let open_rel = region[i..].find("<rdf:li");
+        let close_rel = region[i..].find("</rdf:li>");
+
+        match (open_rel, close_rel) {
+            (None, None) => break,
+            (Some(o), c_opt) if c_opt.map_or(true, |c| o < c) => {
+                let open_idx = i + o;
+                let after = open_idx + 7;
+                let is_tag_boundary = after < n
+                    && matches!(bytes[after], b' ' | b'>' | b'/' | b'\t' | b'\r' | b'\n');
+                if is_tag_boundary {
+                    if let Some(gt_rel) = region[after..].find('>') {
+                        let gt = after + gt_rel;
+                        let self_closing = gt > open_idx && bytes[gt - 1] == b'/';
+                        if self_closing {
+                            if depth == 0 {
+                                blocks.push(&region[open_idx..=gt]);
+                            }
+                        } else {
+                            if depth == 0 {
+                                item_start = Some(open_idx);
+                            }
+                            depth += 1;
+                        }
+                        i = gt + 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i = after;
+                }
+            }
+            (_, Some(c)) => {
+                let close_idx = i + c;
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 {
+                        if let Some(st) = item_start.take() {
+                            blocks.push(&region[st..close_idx]);
+                        }
+                    }
+                }
+                i = close_idx + "</rdf:li>".len();
+            }
+        }
+    }
+
+    blocks
+}
+
+fn push_ableton_color_id(raw_id: u8, colors: &mut Vec<u8>) {
+    // Ableton Live XMP stores 1-based collection numbers:
+    // 1=Red(0), 2=Orange(1), 3=Yellow(2), 4=Green(3), 5=Blue(4), 6=Purple(5), 7=Grey(6)
+    if (1..=7).contains(&raw_id) {
+        let zero_based = raw_id - 1;
+        if !colors.contains(&zero_based) {
+            colors.push(zero_based);
+        }
+    }
+}
+
 fn extract_colors_from_block(block: &str) -> Vec<u8> {
     let mut colors = Vec::new();
-    // Pattern 1: <ablFR:colors> ... <rdf:li>N</rdf:li> ... </ablFR:colors>
+    // Pattern 1: <ablFR:colors> <rdf:Bag> <rdf:li>1</rdf:li> ... </rdf:Bag> </ablFR:colors>
     if let Some(s) = block.find("<ablFR:colors>") {
-        let rest = &block[s + 14..];
+        let rest = &block[s + "<ablFR:colors>".len()..];
         if let Some(e) = rest.find("</ablFR:colors>") {
             let inner = &rest[..e];
             let mut cur = 0;
             while let Some(li_s) = inner[cur..].find("<rdf:li>") {
-                let val_s = cur + li_s + 8;
+                let val_s = cur + li_s + "<rdf:li>".len();
                 if let Some(li_e) = inner[val_s..].find("</rdf:li>") {
-                    if let Ok(idx) = inner[val_s..val_s + li_e].trim().parse::<u8>() {
-                        if idx < 7 && !colors.contains(&idx) {
-                            colors.push(idx);
-                        }
+                    if let Ok(raw_id) = inner[val_s..val_s + li_e].trim().parse::<u8>() {
+                        push_ableton_color_id(raw_id, &mut colors);
                     }
-                    cur = val_s + li_e;
+                    cur = val_s + li_e + "</rdf:li>".len();
                 } else {
                     break;
                 }
@@ -984,20 +1063,51 @@ fn extract_colors_from_block(block: &str) -> Vec<u8> {
     }
     // Pattern 2: <ablFR:color>N</ablFR:color> or ablFR:color="N"
     if let Some(v) = extract_tag_value(block, "ablFR:color") {
-        if let Ok(idx) = v.parse::<u8>() {
-            if idx < 7 && !colors.contains(&idx) {
-                colors.push(idx);
-            }
+        if let Ok(raw_id) = v.parse::<u8>() {
+            push_ableton_color_id(raw_id, &mut colors);
         }
     }
     colors
 }
 
 fn classify_and_clean_ableton_item(raw_path: &str) -> (String, String) {
-    let file_part = raw_path
+    let trimmed = raw_path.trim();
+    let lower_full = trimmed.to_lowercase();
+
+    // Handle Ableton URI entries (e.g. query:Plugins#VST3:Vendor:Name or device:audiofx:Eq8)
+    if lower_full.starts_with("query:")
+        || lower_full.starts_with("device:")
+        || lower_full.starts_with("ableton:")
+        || lower_full.starts_with("vst3:")
+        || lower_full.starts_with("au:")
+    {
+        let after_hash = trimmed.split('#').last().unwrap_or(trimmed);
+        let kind = if lower_full.contains("vst3") {
+            "VST3"
+        } else if lower_full.contains("#au:") || lower_full.starts_with("au:") {
+            "AU"
+        } else if lower_full.contains("#vst:") || lower_full.contains("vst2") {
+            "VST2"
+        } else if lower_full.contains("device") {
+            "Device"
+        } else {
+            "Plugin"
+        };
+        let last_seg = after_hash
+            .rsplit(':')
+            .next()
+            .unwrap_or(after_hash)
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(after_hash)
+            .trim();
+        return (last_seg.to_string(), kind.to_string());
+    }
+
+    let file_part = trimmed
         .rsplit(['/', '\\'])
         .next()
-        .unwrap_or(raw_path)
+        .unwrap_or(trimmed)
         .trim();
     let lower = file_part.to_lowercase();
     for (ext, kind) in [
@@ -1005,6 +1115,9 @@ fn classify_and_clean_ableton_item(raw_path: &str) -> (String, String) {
         (".component", "AU"),
         (".dll", "VST2"),
         (".vst", "VST2"),
+        (".vstpreset", "Preset"),
+        (".aupreset", "Preset"),
+        (".fxp", "Preset"),
         (".amxd", "M4L"),
         (".adv", "Device"),
         (".adg", "Rack"),
@@ -1014,11 +1127,10 @@ fn classify_and_clean_ableton_item(raw_path: &str) -> (String, String) {
             return (clean, kind.to_string());
         }
     }
-    // Sometimes Live stores device URI or plain name like "FabFilter Pro-Q 4"
     (file_part.to_string(), "Item".to_string())
 }
 
-fn collect_xmp_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+fn collect_xmp_files_in_dir(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, seen_paths: &mut HashSet<PathBuf>) {
     if depth == 0 || !dir.exists() {
         return;
     }
@@ -1027,12 +1139,31 @@ fn collect_xmp_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
             let p = entry.path();
             if p.is_file() {
                 if let Some(ext) = p.extension() {
-                    if ext.to_string_lossy().eq_ignore_ascii_case("xmp") {
+                    if ext.to_string_lossy().eq_ignore_ascii_case("xmp") && seen_paths.insert(p.clone()) {
                         out.push(p);
                     }
                 }
             } else if p.is_dir() {
-                collect_xmp_files(&p, depth - 1, out);
+                collect_xmp_files_in_dir(&p, depth - 1, out, seen_paths);
+            }
+        }
+    }
+}
+
+fn find_ableton_folder_info_xmps(root: &Path, depth: usize, out: &mut Vec<PathBuf>, seen_paths: &mut HashSet<PathBuf>) {
+    if depth == 0 || !root.exists() {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.eq_ignore_ascii_case("Ableton Folder Info") {
+                    collect_xmp_files_in_dir(&p, 4, out, seen_paths);
+                } else if !name.starts_with('.') {
+                    find_ableton_folder_info_xmps(&p, depth - 1, out, seen_paths);
+                }
             }
         }
     }
@@ -1051,11 +1182,40 @@ fn build_ableton_collections_report(custom_user_library: Option<&str>) -> Ableto
 
     let user_lib = find_ableton_user_library(custom_user_library);
     let mut xmp_files = Vec::new();
+    let mut seen_xmp_paths = HashSet::new();
 
     if let Some(ref lib_path) = user_lib {
-        let info_dir = lib_path.join("Ableton Folder Info");
-        if info_dir.exists() {
-            collect_xmp_files(&info_dir, 4, &mut xmp_files);
+        // Scan User Library\Ableton Folder Info and any nested Ableton Folder Info (e.g. Presets)
+        find_ableton_folder_info_xmps(lib_path, 4, &mut xmp_files, &mut seen_xmp_paths);
+    }
+
+    // Also check Ableton Folder Info inside standard plugin directories (if Ableton wrote sidecars there)
+    #[cfg(windows)]
+    {
+        for p in [
+            PathBuf::from(r"C:\Program Files\Common Files\VST3\Ableton Folder Info"),
+            PathBuf::from(r"C:\Program Files\VSTPlugins\Ableton Folder Info"),
+            PathBuf::from(r"C:\Program Files\Steinberg\VSTPlugins\Ableton Folder Info"),
+        ] {
+            if p.exists() {
+                collect_xmp_files_in_dir(&p, 3, &mut xmp_files, &mut seen_xmp_paths);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut extra = vec![
+            PathBuf::from("/Library/Audio/Plug-Ins/VST3/Ableton Folder Info"),
+            PathBuf::from("/Library/Audio/Plug-Ins/Components/Ableton Folder Info"),
+        ];
+        if let Some(home) = dirs::home_dir() {
+            extra.push(home.join("Library/Audio/Plug-Ins/VST3/Ableton Folder Info"));
+            extra.push(home.join("Library/Audio/Plug-Ins/Components/Ableton Folder Info"));
+        }
+        for p in extra {
+            if p.exists() {
+                collect_xmp_files_in_dir(&p, 3, &mut xmp_files, &mut seen_xmp_paths);
+            }
         }
     }
 
@@ -1065,15 +1225,13 @@ fn build_ableton_collections_report(custom_user_library: Option<&str>) -> Ableto
     for xmp in &xmp_files {
         if let Ok(content) = fs::read_to_string(xmp) {
             xmp_read += 1;
-            // Split item blocks inside <ablFR:items>
-            let chunks: Vec<&str> = content.split("<rdf:li").collect();
-            for chunk in chunks.iter().skip(1) {
-                let block = chunk.split("</rdf:li>").next().unwrap_or(chunk);
+            let blocks = extract_top_level_rdf_li_blocks(&content);
+            for block in blocks {
                 let raw_path = match extract_tag_value(block, "ablFR:filePath") {
                     Some(v) if !v.is_empty() => v,
                     _ => continue,
                 };
-                // Skip pure audio sample extensions so plugin/device list stays clean
+                // Skip pure audio sample & project extensions so plugin/preset/device list stays clean
                 let low = raw_path.to_lowercase();
                 if low.ends_with(".wav")
                     || low.ends_with(".aif")
@@ -1084,6 +1242,7 @@ fn build_ableton_collections_report(custom_user_library: Option<&str>) -> Ableto
                     || low.ends_with(".als")
                     || low.ends_with(".alc")
                     || low.ends_with(".mid")
+                    || low.ends_with(".asd")
                 {
                     continue;
                 }
