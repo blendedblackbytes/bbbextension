@@ -14,7 +14,7 @@
       </div>
       <div>
         <h1>BBB Extension</h1>
-        <p class="subtitle">Ableton Live Radial Menu & Bridge Utility v0.5.1</p>
+        <p class="subtitle">Ableton Live Radial Menu & Bridge Utility v0.5.2</p>
       </div>
     </div>
     <div class="topbar-actions">
@@ -180,8 +180,15 @@
         <div class="pref-item">
           <label class="checkbox-row">
             <input id="pref-esc" type="checkbox" />
-            <span><code>Esc</code> 키로 포커스된 플러그인 창 닫기</span>
+            <span><code>Esc</code> 키로 플러그인 창 역순(MRU) 닫기</span>
           </label>
+          <p class="pref-desc">연 순서의 반대로 하나씩 닫으며, 중간에 다른 플러그인 창을 클릭하면 그 창부터 닫힙니다. Ableton 메인 창에 포커스가 있어도 작동합니다.</p>
+          <label for="pref-close-all" style="margin-top:4px;">열린 플러그인 창 전부 닫기</label>
+          <select id="pref-close-all">
+            <option value="shift_esc">Shift + Esc (권장 · 충돌 없음)</option>
+            <option value="hold_esc">Esc 길게 누르기 (0.4초)</option>
+            <option value="disabled">사용 안 함</option>
+          </select>
         </div>
 
         <div class="pref-item">

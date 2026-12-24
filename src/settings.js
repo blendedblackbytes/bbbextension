@@ -27,6 +27,7 @@ const STOCK_DEVICES = [
 let config = {
   trigger: "middle_click",
   esc_closes_plugin: true,
+  close_all_shortcut: "shift_esc",
   search_delay_ms: 350,
   load_mode: "bridge",
   fallback_to_macro: true,
@@ -89,6 +90,7 @@ const prefLoadMode = document.getElementById("pref-loadmode");
 const prefFallback = document.getElementById("pref-fallback");
 const prefTrigger = document.getElementById("pref-trigger");
 const prefEsc = document.getElementById("pref-esc");
+const prefCloseAll = document.getElementById("pref-close-all");
 const prefDelay = document.getElementById("pref-delay");
 const prefDelayVal = document.getElementById("pref-delay-val");
 const prefUserLib = document.getElementById("pref-userlib");
@@ -877,6 +879,7 @@ function renderPrefs() {
   prefFallback.checked = config.fallback_to_macro !== false;
   prefTrigger.value = config.trigger || "middle_click";
   prefEsc.checked = Boolean(config.esc_closes_plugin);
+  prefCloseAll.value = config.close_all_shortcut || "shift_esc";
   prefDelay.value = config.search_delay_ms || 350;
   prefDelayVal.textContent = `${prefDelay.value}ms`;
   prefUserLib.value = config.ableton_user_library || "";
@@ -1089,7 +1092,12 @@ prefTrigger.addEventListener("change", () => {
 
 prefEsc.addEventListener("change", () => {
   config.esc_closes_plugin = prefEsc.checked;
-  persistConfig("Esc 설정 저장됨");
+  persistConfig("Esc 역순 닫기 설정 저장됨");
+});
+
+prefCloseAll.addEventListener("change", () => {
+  config.close_all_shortcut = prefCloseAll.value;
+  persistConfig("플러그인 창 전부 닫기 단축키 저장됨");
 });
 
 prefDelay.addEventListener("input", () => {

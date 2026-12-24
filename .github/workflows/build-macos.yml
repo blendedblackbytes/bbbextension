@@ -47,3 +47,11 @@ jobs:
           releaseDraft: true
           prerelease: true
           args: --target ${{ inputs.target || 'universal-apple-darwin' }}
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: BBB-Extension-macOS
+          path: |
+            src-tauri/target/*/release/bundle/dmg/*.dmg
+            src-tauri/target/release/bundle/dmg/*.dmg
+          if-no-files-found: ignore

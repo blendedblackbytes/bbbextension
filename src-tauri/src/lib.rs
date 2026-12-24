@@ -46,6 +46,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_close_all_shortcut() -> String {
+    "shift_esc".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginItem {
     pub label: String,
@@ -63,6 +67,8 @@ pub struct PluginItem {
 pub struct AppConfig {
     pub trigger: String, // "middle_click" | "alt_right_click"
     pub esc_closes_plugin: bool,
+    #[serde(default = "default_close_all_shortcut")]
+    pub close_all_shortcut: String, // "shift_esc" | "hold_esc" | "disabled"
     pub search_delay_ms: u64,
     #[serde(default = "default_load_mode")]
     pub load_mode: String, // "bridge" | "macro"
@@ -78,6 +84,7 @@ impl Default for AppConfig {
         Self {
             trigger: "middle_click".to_string(),
             esc_closes_plugin: true,
+            close_all_shortcut: "shift_esc".to_string(),
             search_delay_ms: 350,
             load_mode: "bridge".to_string(),
             fallback_to_macro: true,
@@ -158,6 +165,13 @@ struct SharedState {
     mouse_x: f64,
     mouse_y: f64,
     alt_pressed: bool,
+    shift_pressed: bool,
+    esc_is_down: bool,
+    esc_press_seq: u64,
+    esc_hold_fired: bool,
+    plugin_mru_stack: Vec<usize>,
+    recently_closed_hwnds: HashMap<usize, Instant>,
+    last_close_action: Option<Instant>,
     middle_down_pos: Option<(f64, f64)>,
     middle_down_time: Option<Instant>,
     right_down_pos: Option<(f64, f64)>,
@@ -195,6 +209,12 @@ fn load_or_create_config() -> AppConfig {
             }
             if cfg.load_mode != "bridge" && cfg.load_mode != "macro" {
                 cfg.load_mode = "bridge".to_string();
+            }
+            if cfg.close_all_shortcut != "shift_esc"
+                && cfg.close_all_shortcut != "hold_esc"
+                && cfg.close_all_shortcut != "disabled"
+            {
+                cfg.close_all_shortcut = "shift_esc".to_string();
             }
             return cfg;
         }
@@ -407,9 +427,15 @@ fn focus_ableton_main_window() {
 }
 
 #[cfg(windows)]
-fn close_ableton_plugin_window_if_focused() -> bool {
+fn is_shift_physically_down() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
+    unsafe { (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(windows)]
+fn is_ableton_modal_dialog_focused() -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClassNameW, GetForegroundWindow, GetWindowTextW, PostMessageW, WM_CLOSE,
+        GetClassNameW, GetForegroundWindow, GetWindowTextW,
     };
     unsafe {
         let hwnd = GetForegroundWindow();
@@ -419,20 +445,273 @@ fn close_ableton_plugin_window_if_focused() -> bool {
         let mut class_buf = [0u16; 256];
         let clen = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
         let class_name = String::from_utf16_lossy(&class_buf[..clen as usize]);
+        if class_name == "#32770" {
+            return true;
+        }
 
         let mut title_buf = [0u16; 256];
         let tlen = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
         let title = String::from_utf16_lossy(&title_buf[..tlen as usize]);
+        let tl = title.trim().to_lowercase();
+        matches!(
+            tl.as_str(),
+            "preferences"
+                | "options"
+                | "export audio/video"
+                | "about ableton live"
+                | "ableton live"
+        )
+    }
+}
 
-        let is_plugin = class_name.contains("Vst")
-            || (class_name.contains("Ableton") && !title.contains("Ableton Live"));
+#[cfg(windows)]
+fn is_ableton_plugin_hwnd(hwnd: windows_sys::Win32::Foundation::HWND, ableton_pid: u32) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+        GWL_STYLE, WS_CAPTION, WS_CHILD,
+    };
+    unsafe {
+        if hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
+            return false;
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        if (style & WS_CHILD) != 0 {
+            return false;
+        }
 
-        if is_plugin {
-            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        let mut class_buf = [0u16; 256];
+        let clen = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+        let class_name = String::from_utf16_lossy(&class_buf[..clen as usize]);
+
+        let mut title_buf = [0u16; 256];
+        let tlen = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+        let title = String::from_utf16_lossy(&title_buf[..tlen as usize]);
+        let title_trimmed = title.trim();
+
+        // Never treat Ableton Live main / 2nd window or standard Win32 dialogs as plugins
+        if title_trimmed.contains("Ableton Live") || class_name == "#32770" {
+            return false;
+        }
+
+        // Ableton's native VST2/VST3 host window class (e.g. AbletonVstPlugClass)
+        if class_name.contains("Vst") {
             return true;
+        }
+
+        // Other floating plugin windows inside Ableton's own process (e.g. custom bridged/M4L)
+        if ableton_pid != 0 {
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == ableton_pid {
+                let has_caption = (style & WS_CAPTION) == WS_CAPTION;
+                if !has_caption || title_trimmed.is_empty() {
+                    return false;
+                }
+                let cl = class_name.to_lowercase();
+                if cl.starts_with("tooltips")
+                    || cl.contains("ime")
+                    || cl.contains("gdi+")
+                    || cl == "ableton live window class"
+                {
+                    return false;
+                }
+                let tl = title_trimmed.to_lowercase();
+                if matches!(
+                    tl.as_str(),
+                    "preferences"
+                        | "options"
+                        | "export audio/video"
+                        | "about ableton live"
+                        | "live"
+                ) {
+                    return false;
+                }
+                return true;
+            }
         }
         false
     }
+}
+
+#[cfg(windows)]
+fn enumerate_ableton_plugin_hwnds() -> (Vec<usize>, Option<usize>) {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetForegroundWindow, GetWindow, GetWindowTextW, GetWindowThreadProcessId,
+        IsWindowVisible, GW_OWNER,
+    };
+
+    // 1. Find Ableton Live main PID
+    unsafe extern "system" fn find_pid_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut buf = [0u16; 256];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if title.contains("Ableton Live") {
+                let mut pid: u32 = 0;
+                GetWindowThreadProcessId(hwnd, &mut pid);
+                if pid != 0 {
+                    *(lparam as *mut u32) = pid;
+                    return 0;
+                }
+            }
+        }
+        1
+    }
+
+    struct CollectCtx {
+        ableton_pid: u32,
+        hwnds: Vec<usize>,
+    }
+
+    unsafe extern "system" fn collect_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam as *mut CollectCtx);
+        if is_ableton_plugin_hwnd(hwnd, ctx.ableton_pid) {
+            ctx.hwnds.push(hwnd as usize);
+        }
+        1
+    }
+
+    unsafe {
+        let mut ableton_pid: u32 = 0;
+        EnumWindows(Some(find_pid_cb), (&mut ableton_pid as *mut u32) as LPARAM);
+
+        let mut ctx = CollectCtx {
+            ableton_pid,
+            hwnds: Vec::new(),
+        };
+        EnumWindows(Some(collect_cb), (&mut ctx as *mut CollectCtx) as LPARAM);
+
+        let fg = GetForegroundWindow();
+        let fg_plugin = if !fg.is_null() {
+            let fg_id = fg as usize;
+            if ctx.hwnds.contains(&fg_id) {
+                Some(fg_id)
+            } else {
+                // If user clicked a plugin's owned sub-popup, map back to its owner plugin HWND
+                let owner = GetWindow(fg, GW_OWNER);
+                let owner_id = owner as usize;
+                if !owner.is_null() && ctx.hwnds.contains(&owner_id) {
+                    Some(owner_id)
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        (ctx.hwnds, fg_plugin)
+    }
+}
+
+#[cfg(windows)]
+fn sync_plugin_mru_stack(st: &mut SharedState, allow_focus_promote: bool) {
+    let now = Instant::now();
+    st.recently_closed_hwnds
+        .retain(|_, closed_at| now.duration_since(*closed_at) < Duration::from_millis(750));
+
+    let (open_z_order, fg_plugin) = enumerate_ableton_plugin_hwnds();
+    let open_set: HashSet<usize> = open_z_order
+        .iter()
+        .copied()
+        .filter(|id| !st.recently_closed_hwnds.contains_key(id))
+        .collect();
+
+    // 1. Remove windows that were closed manually
+    st.plugin_mru_stack.retain(|id| open_set.contains(id));
+
+    // 2. Append newly opened plugin windows (reverse Z-order so topmost ends up at the back)
+    for &id in open_z_order.iter().rev() {
+        if open_set.contains(&id) && !st.plugin_mru_stack.contains(&id) {
+            st.plugin_mru_stack.push(id);
+        }
+    }
+
+    // 3. Promote currently focused plugin window to top of MRU stack
+    // Skip promotion for 180ms right after an Esc close so OS auto-focus bounce doesn't disturb MRU order
+    let in_post_close_grace = st
+        .last_close_action
+        .map(|t| now.duration_since(t) < Duration::from_millis(180))
+        .unwrap_or(false);
+
+    if allow_focus_promote && !in_post_close_grace {
+        if let Some(fg_id) = fg_plugin {
+            if open_set.contains(&fg_id) {
+                if st.plugin_mru_stack.last().copied() != Some(fg_id) {
+                    st.plugin_mru_stack.retain(|&id| id != fg_id);
+                    st.plugin_mru_stack.push(fg_id);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn post_close_hwnd(hwnd_id: usize) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW, WM_CLOSE};
+    unsafe {
+        let hwnd = hwnd_id as HWND;
+        if !hwnd.is_null() && IsWindow(hwnd) != 0 {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn close_top_plugin_window_mru(shared: &Arc<Mutex<SharedState>>) -> bool {
+    if !is_ableton_active() || is_ableton_modal_dialog_focused() {
+        return false;
+    }
+    let target = {
+        let mut st = shared.lock().unwrap();
+        sync_plugin_mru_stack(&mut st, true);
+        if let Some(id) = st.plugin_mru_stack.pop() {
+            let now = Instant::now();
+            st.recently_closed_hwnds.insert(id, now);
+            st.last_close_action = Some(now);
+            Some(id)
+        } else {
+            None
+        }
+    };
+    if let Some(id) = target {
+        post_close_hwnd(id);
+        return true;
+    }
+    false
+}
+
+#[cfg(windows)]
+fn close_all_plugin_windows(shared: &Arc<Mutex<SharedState>>) -> usize {
+    if !is_ableton_active() || is_ableton_modal_dialog_focused() {
+        return 0;
+    }
+    let targets: Vec<usize> = {
+        let mut st = shared.lock().unwrap();
+        sync_plugin_mru_stack(&mut st, false);
+        let list: Vec<usize> = st.plugin_mru_stack.drain(..).rev().collect();
+        let now = Instant::now();
+        for &id in &list {
+            st.recently_closed_hwnds.insert(id, now);
+        }
+        if !list.is_empty() {
+            st.last_close_action = Some(now);
+        }
+        list
+    };
+    let count = targets.len();
+    for id in targets {
+        post_close_hwnd(id);
+    }
+    if count > 0 {
+        focus_ableton_main_window();
+    }
+    count
 }
 
 #[cfg(windows)]
@@ -577,20 +856,38 @@ fn focus_ableton_main_window() {
 }
 
 #[cfg(target_os = "macos")]
-fn close_ableton_plugin_window_if_focused() -> bool {
+fn is_shift_physically_down() -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn close_top_plugin_window_mru(_shared: &Arc<Mutex<SharedState>>) -> bool {
     use std::process::Command;
+    // On macOS, System Events returns `windows` in front-to-back MRU Z-order.
     let script = r#"
     tell application "System Events"
         set frontApp to name of first application process whose frontmost is true
         if frontApp contains "Live" then
             tell process frontApp
-                if (count of windows) > 1 then
-                    set winTitle to name of front window
-                    if winTitle does not contain "Ableton Live" then
-                        keystroke "w" using command down
-                        return "closed"
+                set idx to 0
+                repeat with w in (every window)
+                    set idx to idx + 1
+                    set winTitle to ""
+                    try
+                        set winTitle to name of w
+                    end try
+                    if winTitle does not contain "Ableton Live" and winTitle is not "Settings" and winTitle is not "Preferences" and winTitle is not "" then
+                        try
+                            click (first button of w whose subrole is "AXCloseButton")
+                            return "closed"
+                        on error
+                            if idx is 1 then
+                                keystroke "w" using command down
+                                return "closed"
+                            end if
+                        end try
                     end if
-                end if
+                end repeat
             end tell
         end if
     end tell
@@ -599,6 +896,41 @@ fn close_ableton_plugin_window_if_focused() -> bool {
         return String::from_utf8_lossy(&out.stdout).contains("closed");
     }
     false
+}
+
+#[cfg(target_os = "macos")]
+fn close_all_plugin_windows(_shared: &Arc<Mutex<SharedState>>) -> usize {
+    use std::process::Command;
+    let script = r#"
+    tell application "System Events"
+        set frontApp to name of first application process whose frontmost is true
+        set closedCount to 0
+        if frontApp contains "Live" then
+            tell process frontApp
+                repeat with w in (every window)
+                    set winTitle to ""
+                    try
+                        set winTitle to name of w
+                    end try
+                    if winTitle does not contain "Ableton Live" and winTitle is not "Settings" and winTitle is not "Preferences" and winTitle is not "" then
+                        try
+                            click (first button of w whose subrole is "AXCloseButton")
+                            set closedCount to closedCount + 1
+                        end try
+                    end if
+                end repeat
+            end tell
+        end if
+        return closedCount as text
+    end tell
+    "#;
+    if let Ok(out) = Command::new("osascript").args(["-e", script]).output() {
+        return String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(0);
+    }
+    0
 }
 
 #[cfg(target_os = "macos")]
@@ -641,8 +973,16 @@ fn is_ableton_active() -> bool {
 #[cfg(not(any(windows, target_os = "macos")))]
 fn focus_ableton_main_window() {}
 #[cfg(not(any(windows, target_os = "macos")))]
-fn close_ableton_plugin_window_if_focused() -> bool {
+fn is_shift_physically_down() -> bool {
     false
+}
+#[cfg(not(any(windows, target_os = "macos")))]
+fn close_top_plugin_window_mru(_shared: &Arc<Mutex<SharedState>>) -> bool {
+    false
+}
+#[cfg(not(any(windows, target_os = "macos")))]
+fn close_all_plugin_windows(_shared: &Arc<Mutex<SharedState>>) -> usize {
+    0
 }
 #[cfg(not(any(windows, target_os = "macos")))]
 fn trigger_ableton_browser_load(_query: &str, _delay_ms: u64, _result_index: u32) {}
@@ -1800,6 +2140,12 @@ fn save_config(
     if new_config.load_mode != "bridge" && new_config.load_mode != "macro" {
         new_config.load_mode = "bridge".to_string();
     }
+    if new_config.close_all_shortcut != "shift_esc"
+        && new_config.close_all_shortcut != "hold_esc"
+        && new_config.close_all_shortcut != "disabled"
+    {
+        new_config.close_all_shortcut = "shift_esc".to_string();
+    }
     new_config.search_delay_ms = new_config.search_delay_ms.clamp(120, 1000);
     save_config_to_disk(&new_config)?;
     {
@@ -1951,6 +2297,13 @@ pub fn run() {
         mouse_x: 500.0,
         mouse_y: 500.0,
         alt_pressed: false,
+        shift_pressed: false,
+        esc_is_down: false,
+        esc_press_seq: 0,
+        esc_hold_fired: false,
+        plugin_mru_stack: Vec::new(),
+        recently_closed_hwnds: HashMap::new(),
+        last_close_action: None,
         middle_down_pos: None,
         middle_down_time: None,
         right_down_pos: None,
@@ -1958,6 +2311,8 @@ pub fn run() {
     }));
 
     let shared_for_listener = Arc::clone(&shared);
+    #[cfg(windows)]
+    let shared_for_mru = Arc::clone(&shared);
 
     tauri::Builder::default()
         .manage(shared)
@@ -2032,6 +2387,22 @@ pub fn run() {
                 open_settings_window(app.handle());
             }
 
+            // Lightweight MRU plugin window tracker thread (100ms interval on Windows)
+            #[cfg(windows)]
+            {
+                let mru_state = Arc::clone(&shared_for_mru);
+                thread::spawn(move || loop {
+                    {
+                        let mut st = mru_state.lock().unwrap();
+                        if st.config.esc_closes_plugin || st.config.close_all_shortcut != "disabled"
+                        {
+                            sync_plugin_mru_stack(&mut st, true);
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                });
+            }
+
             let app_handle = app.handle().clone();
             thread::spawn(move || {
                 let _ = listen(move |event: Event| {
@@ -2048,10 +2419,28 @@ pub fn run() {
                         | EventType::KeyRelease(RdevKey::AltGr) => {
                             st.alt_pressed = false;
                         }
+                        EventType::KeyPress(RdevKey::ShiftLeft)
+                        | EventType::KeyPress(RdevKey::ShiftRight) => {
+                            st.shift_pressed = true;
+                        }
+                        EventType::KeyRelease(RdevKey::ShiftLeft)
+                        | EventType::KeyRelease(RdevKey::ShiftRight) => {
+                            st.shift_pressed = false;
+                        }
                         EventType::KeyPress(RdevKey::Escape) => {
+                            // Ignore OS auto-repeat while Escape is held down
+                            if st.esc_is_down {
+                                return;
+                            }
+                            st.esc_is_down = true;
+                            st.esc_press_seq = st.esc_press_seq.wrapping_add(1);
+                            st.esc_hold_fired = false;
+
+                            // Always close BBB Extension windows first
                             if let Some(win) = app_handle.get_webview_window("radial") {
                                 if win.is_visible().unwrap_or(false) {
                                     let _ = win.hide();
+                                    st.esc_hold_fired = true;
                                     return;
                                 }
                             }
@@ -2060,12 +2449,76 @@ pub fn run() {
                                     && win.is_focused().unwrap_or(false)
                                 {
                                     let _ = win.hide();
+                                    st.esc_hold_fired = true;
                                     return;
                                 }
                             }
-                            if st.config.esc_closes_plugin {
+
+                            let close_all_mode = st.config.close_all_shortcut.clone();
+                            let esc_enabled = st.config.esc_closes_plugin;
+                            let shift_down = st.shift_pressed || is_shift_physically_down();
+                            let seq = st.esc_press_seq;
+
+                            // Mode 1: Shift + Esc closes all open plugin windows immediately
+                            if close_all_mode == "shift_esc" && shift_down {
+                                st.esc_hold_fired = true;
                                 drop(st);
-                                let _ = close_ableton_plugin_window_if_focused();
+                                let s = Arc::clone(&shared_for_listener);
+                                thread::spawn(move || {
+                                    let _ = close_all_plugin_windows(&s);
+                                });
+                                return;
+                            }
+
+                            // Mode 2: Hold Esc (400ms) closes all; short tap closes top 1 on KeyRelease
+                            if close_all_mode == "hold_esc" {
+                                drop(st);
+                                let s = Arc::clone(&shared_for_listener);
+                                thread::spawn(move || {
+                                    thread::sleep(Duration::from_millis(400));
+                                    let should_fire = {
+                                        let mut guard = s.lock().unwrap();
+                                        if guard.esc_is_down
+                                            && guard.esc_press_seq == seq
+                                            && !guard.esc_hold_fired
+                                        {
+                                            guard.esc_hold_fired = true;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if should_fire {
+                                        let _ = close_all_plugin_windows(&s);
+                                    }
+                                });
+                                return;
+                            }
+
+                            // Default: immediate MRU 1-by-1 close on Esc KeyPress
+                            if esc_enabled {
+                                drop(st);
+                                let s = Arc::clone(&shared_for_listener);
+                                thread::spawn(move || {
+                                    let _ = close_top_plugin_window_mru(&s);
+                                });
+                            }
+                        }
+                        EventType::KeyRelease(RdevKey::Escape) => {
+                            let was_down = st.esc_is_down;
+                            let hold_fired = st.esc_hold_fired;
+                            let close_all_mode = st.config.close_all_shortcut.clone();
+                            let esc_enabled = st.config.esc_closes_plugin;
+                            st.esc_is_down = false;
+                            st.esc_hold_fired = false;
+
+                            if was_down && !hold_fired && close_all_mode == "hold_esc" && esc_enabled
+                            {
+                                drop(st);
+                                let s = Arc::clone(&shared_for_listener);
+                                thread::spawn(move || {
+                                    let _ = close_top_plugin_window_mru(&s);
+                                });
                             }
                         }
                         EventType::ButtonPress(Button::Middle) => {
