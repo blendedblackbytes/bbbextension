@@ -1,7 +1,7 @@
 {
-  "name": "ableton-radial-suite",
-  "version": "0.1.0",
-  "description": "Cross-platform radial menu and workflow utility for Ableton Live",
+  "name": "bbb-extension",
+  "version": "0.2.0",
+  "description": "BBB Extension - Cross-platform radial plugin menu & workflow utility for Ableton Live",
   "scripts": {
     "tauri": "tauri",
     "dev": "tauri dev",

@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BBB Extension</title>
+  <link rel="stylesheet" href="settings.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-badge">
+        <img src="assets/bbb-logo.svg" alt="BBB" />
+      </div>
+      <div>
+        <h1>BBB Extension</h1>
+        <p class="subtitle">Ableton Live Radial Menu & Workflow Utility</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <span id="slot-counter" class="pill">0 / 12</span>
+      <button id="btn-open-folder" class="btn-ghost" title="config.json 파일 공유용 폴더 열기">설정 폴더</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- Left Column: Registered Radial Menu + Manual Add -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2>원형 메뉴 목록</h2>
+        <span class="hint">등록된 개수만큼 자동 분할 (최대 12개)</span>
+      </div>
+
+      <form id="add-form" class="add-form">
+        <div class="form-row">
+          <div class="field grow">
+            <label for="input-query">Ableton 브라우저 검색어 *</label>
+            <input id="input-query" type="text" placeholder="예: Serum 2, Pro-Q 4, UADx 1176" required />
+          </div>
+          <div class="field">
+            <label for="input-label">표시 이름</label>
+            <input id="input-label" type="text" placeholder="비우면 자동" />
+          </div>
+          <div class="field small">
+            <label for="input-index" title="동일 이름 플러그인(예: Serum FX)이 먼저 뜰 때 2번째로 지정">결과 순번</label>
+            <select id="input-index">
+              <option value="1">#1 (기본)</option>
+              <option value="2">#2</option>
+              <option value="3">#3</option>
+              <option value="4">#4</option>
+              <option value="5">#5</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row align-center">
+          <div id="color-picker" class="color-picker"></div>
+          <button type="submit" id="btn-add-submit" class="btn-primary">+ 메뉴에 추가</button>
+        </div>
+      </form>
+
+      <div id="menu-list" class="menu-list"></div>
+    </section>
+
+    <!-- Right Column: Quick Scan & Stock Devices + Settings -->
+    <section class="panel right-panel">
+      <div class="tabs">
+        <button class="tab active" data-tab="scan">간편 등록 (스캔)</button>
+        <button class="tab" data-tab="prefs">동작 설정</button>
+      </div>
+
+      <!-- Tab 1: Plugin Scanner & Quick Stock -->
+      <div id="tab-scan" class="tab-body active">
+        <div class="scan-bar">
+          <input id="scan-filter" type="text" placeholder="설치된 플러그인 필터링..." />
+          <button id="btn-scan" class="btn-secondary">내 PC 스캔</button>
+        </div>
+
+        <div class="section-mini-title">Ableton 기본 디바이스 원클릭 추가</div>
+        <div id="stock-chips" class="chip-grid"></div>
+
+        <div class="section-mini-title" style="margin-top:12px;">
+          설치된 VST3 / AU / VST2 <span id="scan-count" class="muted"></span>
+        </div>
+        <div id="scanned-list" class="scanned-list">
+          <div class="empty-msg">위 <b>내 PC 스캔</b> 버튼을 누르면 설치된 플러그인을 불러와 원클릭으로 등록할 수 있습니다.</div>
+        </div>
+      </div>
+
+      <!-- Tab 2: Preferences -->
+      <div id="tab-prefs" class="tab-body">
+        <div class="pref-item">
+          <label for="pref-trigger">원형 메뉴 호출 트리거</label>
+          <select id="pref-trigger">
+            <option value="middle_click">마우스 휠 짧게 클릭 (드래그 패닝 유지)</option>
+            <option value="alt_right_click">Alt / Option + 우클릭</option>
+          </select>
+          <p class="pref-desc">휠 버튼을 길게 누르고 드래그하면 Ableton 어레인지먼트 패닝이 그대로 작동합니다.</p>
+        </div>
+
+        <div class="pref-item">
+          <label class="checkbox-row">
+            <input id="pref-esc" type="checkbox" />
+            <span><code>Esc</code> 키로 포커스된 플러그인 창 닫기</span>
+          </label>
+          <p class="pref-desc">Ableton 메인 창은 유지하고, 열려 있는 VST/AU 플러그인 창만 닫습니다.</p>
+        </div>
+
+        <div class="pref-item">
+          <div class="range-head">
+            <label for="pref-delay">브라우저 검색 대기 시간</label>
+            <span id="pref-delay-val" class="mono">350ms</span>
+          </div>
+          <input id="pref-delay" type="range" min="150" max="800" step="25" value="350" />
+          <p class="pref-desc">검색까지만 되고 로드가 안 될 때는 400~550ms 정도로 늘려보세요.</p>
+        </div>
+
+        <div class="tip-box">
+          <strong>Serum FX처럼 다른 플러그인이 먼저 걸릴 때</strong>
+          <p>왼쪽 목록에서 해당 플러그인의 <b>결과 순번(#2, #3)</b>을 바꾸거나, 검색어를 Ableton 브라우저에 표시되는 정확한 이름으로 수정해 주세요.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast"></div>
+  <script src="settings.js"></script>
+</body>
+</html>
