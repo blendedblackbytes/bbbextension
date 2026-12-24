@@ -982,47 +982,52 @@ fn extract_top_level_rdf_li_blocks(content: &str) -> Vec<&str> {
         let open_rel = region[i..].find("<rdf:li");
         let close_rel = region[i..].find("</rdf:li>");
 
-        match (open_rel, close_rel) {
+        let is_open = match (open_rel, close_rel) {
             (None, None) => break,
-            (Some(o), c_opt) if c_opt.map_or(true, |c| o < c) => {
-                let open_idx = i + o;
-                let after = open_idx + 7;
-                let is_tag_boundary = after < n
-                    && matches!(bytes[after], b' ' | b'>' | b'/' | b'\t' | b'\r' | b'\n');
-                if is_tag_boundary {
-                    if let Some(gt_rel) = region[after..].find('>') {
-                        let gt = after + gt_rel;
-                        let self_closing = gt > open_idx && bytes[gt - 1] == b'/';
-                        if self_closing {
-                            if depth == 0 {
-                                blocks.push(&region[open_idx..=gt]);
-                            }
-                        } else {
-                            if depth == 0 {
-                                item_start = Some(open_idx);
-                            }
-                            depth += 1;
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (Some(o), Some(c)) => o < c,
+        };
+
+        if is_open {
+            let o = open_rel.unwrap();
+            let open_idx = i + o;
+            let after = open_idx + 7;
+            let is_tag_boundary = after < n
+                && matches!(bytes[after], b' ' | b'>' | b'/' | b'\t' | b'\r' | b'\n');
+            if is_tag_boundary {
+                if let Some(gt_rel) = region[after..].find('>') {
+                    let gt = after + gt_rel;
+                    let self_closing = gt > open_idx && bytes[gt - 1] == b'/';
+                    if self_closing {
+                        if depth == 0 {
+                            blocks.push(&region[open_idx..=gt]);
                         }
-                        i = gt + 1;
                     } else {
-                        break;
-                    }
-                } else {
-                    i = after;
-                }
-            }
-            (_, Some(c)) => {
-                let close_idx = i + c;
-                if depth > 0 {
-                    depth -= 1;
-                    if depth == 0 {
-                        if let Some(st) = item_start.take() {
-                            blocks.push(&region[st..close_idx]);
+                        if depth == 0 {
+                            item_start = Some(open_idx);
                         }
+                        depth += 1;
+                    }
+                    i = gt + 1;
+                } else {
+                    break;
+                }
+            } else {
+                i = after;
+            }
+        } else {
+            let c = close_rel.unwrap();
+            let close_idx = i + c;
+            if depth > 0 {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(st) = item_start.take() {
+                        blocks.push(&region[st..close_idx]);
                     }
                 }
-                i = close_idx + "</rdf:li>".len();
             }
+            i = close_idx + "</rdf:li>".len();
         }
     }
 
