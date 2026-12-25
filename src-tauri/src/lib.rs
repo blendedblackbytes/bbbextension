@@ -17,8 +17,10 @@ use tauri::{
 };
 
 pub const MAX_ITEMS: usize = 12;
-const RADIAL_CENTER_X: f64 = 300.0;
-const RADIAL_CENTER_Y: f64 = 264.0;
+const LAYOUT_WIN_W: f64 = 600.0;
+const LAYOUT_WIN_H: f64 = 620.0;
+const LAYOUT_CENTER_X: f64 = 300.0;
+const LAYOUT_CENTER_Y: f64 = 264.0;
 
 const BRIDGE_ADDR: &str = "127.0.0.1:41955";
 const INSTANCE_LOCK_ADDR: &str = "127.0.0.1:41956";
@@ -286,6 +288,7 @@ struct MruState {
 struct AppState {
     config: Mutex<AppConfig>,
     catalog_cache: Mutex<Option<(Instant, Vec<CatalogItem>)>>,
+    radial_bounds: Arc<Mutex<Option<(i32, i32, u32, u32)>>>,
     atomics: Arc<HookAtomics>,
     mru: Arc<Mutex<MruState>>,
     _instance_guard: TcpListener,
@@ -482,36 +485,40 @@ fn execute_plugin_load(
 
 #[cfg(windows)]
 fn is_ableton_running() -> bool {
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetWindowTextW,
+    use std::mem::{size_of, zeroed};
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
     };
 
-    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let mut class_buf = [0u16; 128];
-        let clen = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
-        if clen > 0 {
-            let cname = String::from_utf16_lossy(&class_buf[..clen as usize]);
-            if cname.contains("Ableton Live Window Class") {
-                *(lparam as *mut bool) = true;
-                return 0;
-            }
-        }
-        let mut title_buf = [0u16; 128];
-        let tlen = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
-        if tlen > 0 {
-            let title = String::from_utf16_lossy(&title_buf[..tlen as usize]);
-            if title.contains("Ableton Live") {
-                *(lparam as *mut bool) = true;
-                return 0;
-            }
-        }
-        1
-    }
-
     unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return false;
+        }
+        let mut entry: PROCESSENTRY32W = zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
         let mut found = false;
-        EnumWindows(Some(cb), (&mut found as *mut bool) as LPARAM);
+
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
+                if name.starts_with("ableton live") && name.ends_with(".exe") {
+                    found = true;
+                    break;
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
         found
     }
 }
@@ -1841,42 +1848,162 @@ fn hide_radial_window(app: &AppHandle, atomics: &HookAtomics) {
     }
 }
 
-fn show_radial_at_cursor(app: &AppHandle, atomics: &HookAtomics, x: f64, y: f64) {
+fn find_monitor_for_cursor(
+    win: &tauri::WebviewWindow,
+    x: f64,
+    y: f64,
+) -> Option<(i32, i32, u32, u32, f64)> {
+    if let Ok(monitors) = win.available_monitors() {
+        for m in &monitors {
+            let pos = m.position();
+            let size = m.size();
+            let scale = m.scale_factor();
+            #[cfg(target_os = "macos")]
+            {
+                let mx = pos.x as f64 / scale;
+                let my = pos.y as f64 / scale;
+                let mw = size.width as f64 / scale;
+                let mh = size.height as f64 / scale;
+                if x >= mx && x < mx + mw && y >= my && y < my + mh {
+                    return Some((pos.x, pos.y, size.width, size.height, scale));
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let mx = pos.x as f64;
+                let my = pos.y as f64;
+                let mw = size.width as f64;
+                let mh = size.height as f64;
+                if x >= mx && x < mx + mw && y >= my && y < my + mh {
+                    return Some((pos.x, pos.y, size.width, size.height, scale));
+                }
+            }
+        }
+    }
+    let fallback = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| win.primary_monitor().ok().flatten());
+    fallback.map(|m| {
+        let pos = m.position();
+        let size = m.size();
+        (pos.x, pos.y, size.width, size.height, m.scale_factor())
+    })
+}
+
+fn show_radial_at_cursor(
+    app: &AppHandle,
+    atomics: &HookAtomics,
+    radial_bounds: &Mutex<Option<(i32, i32, u32, u32)>>,
+    x: f64,
+    y: f64,
+) {
     if let Some(win) = app.get_webview_window("radial") {
         atomics.editing_mode.store(false, Ordering::Relaxed);
-        #[cfg(target_os = "macos")]
-        {
-            let pos = tauri::LogicalPosition::new(x - RADIAL_CENTER_X, y - RADIAL_CENTER_Y);
-            let _ = win.set_position(pos);
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let scale = win.scale_factor().unwrap_or(1.0);
-            let pos = tauri::PhysicalPosition::new(
-                (x - RADIAL_CENTER_X * scale) as i32,
-                (y - RADIAL_CENTER_Y * scale) as i32,
-            );
-            let _ = win.set_position(pos);
-        }
+
+        let (win_w, win_h, cx, cy) =
+            if let Some((mx, my, mw, mh, scale)) = find_monitor_for_cursor(&win, x, y) {
+                // Keep 1px shorter on Windows so DWM never activates exclusive fullscreen (black bg)
+                #[cfg(windows)]
+                let mh_safe = mh.saturating_sub(1).max(1);
+                #[cfg(not(windows))]
+                let mh_safe = mh;
+
+                let desired = (mx, my, mw, mh_safe);
+                let mut bounds_guard = radial_bounds.lock().unwrap();
+                if *bounds_guard != Some(desired) {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = win.set_position(tauri::LogicalPosition::new(
+                            mx as f64 / scale,
+                            my as f64 / scale,
+                        ));
+                        let _ = win.set_size(tauri::LogicalSize::new(
+                            mw as f64 / scale,
+                            mh_safe as f64 / scale,
+                        ));
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = win.set_position(tauri::PhysicalPosition::new(mx, my));
+                        let _ = win.set_size(tauri::PhysicalSize::new(mw, mh_safe));
+                    }
+                    *bounds_guard = Some(desired);
+                }
+                drop(bounds_guard);
+
+                let lw = mw as f64 / scale;
+                let lh = mh_safe as f64 / scale;
+                #[cfg(target_os = "macos")]
+                let (lcx, lcy) = (x - (mx as f64 / scale), y - (my as f64 / scale));
+                #[cfg(not(target_os = "macos"))]
+                let (lcx, lcy) = ((x - mx as f64) / scale, (y - my as f64) / scale);
+
+                (lw, lh, lcx, lcy)
+            } else {
+                // Fallback to compact 600x620 at cursor if monitor info is unavailable
+                *radial_bounds.lock().unwrap() = None;
+                let _ = win.set_size(tauri::LogicalSize::new(LAYOUT_WIN_W, LAYOUT_WIN_H));
+                #[cfg(target_os = "macos")]
+                let _ = win.set_position(tauri::LogicalPosition::new(
+                    x - LAYOUT_CENTER_X,
+                    y - LAYOUT_CENTER_Y,
+                ));
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let scale = win.scale_factor().unwrap_or(1.0);
+                    let _ = win.set_position(tauri::PhysicalPosition::new(
+                        (x - LAYOUT_CENTER_X * scale) as i32,
+                        (y - LAYOUT_CENTER_Y * scale) as i32,
+                    ));
+                }
+                (LAYOUT_WIN_W, LAYOUT_WIN_H, LAYOUT_CENTER_X, LAYOUT_CENTER_Y)
+            };
+
+        let _ = app.emit(
+            "radial-opened",
+            serde_json::json!({
+                "edit": false,
+                "cx": cx,
+                "cy": cy,
+                "winW": win_w,
+                "winH": win_h,
+            }),
+        );
         let _ = win.show();
         let _ = win.set_focus();
         atomics.radial_visible.store(true, Ordering::Relaxed);
-        let _ = app.emit("radial-opened", serde_json::json!({ "edit": false }));
     }
 }
 
-fn show_radial_layout_mode(app: &AppHandle, atomics: &HookAtomics) {
+fn show_radial_layout_mode(
+    app: &AppHandle,
+    atomics: &HookAtomics,
+    radial_bounds: &Mutex<Option<(i32, i32, u32, u32)>>,
+) {
     if let Some(set_win) = app.get_webview_window("settings") {
         let _ = set_win.hide();
         atomics.settings_visible.store(false, Ordering::Relaxed);
     }
     if let Some(win) = app.get_webview_window("radial") {
         atomics.editing_mode.store(true, Ordering::Relaxed);
+        *radial_bounds.lock().unwrap() = None;
+        let _ = win.set_size(tauri::LogicalSize::new(LAYOUT_WIN_W, LAYOUT_WIN_H));
         let _ = win.center();
+        let _ = app.emit(
+            "radial-opened",
+            serde_json::json!({
+                "edit": true,
+                "cx": LAYOUT_CENTER_X,
+                "cy": LAYOUT_CENTER_Y,
+                "winW": LAYOUT_WIN_W,
+                "winH": LAYOUT_WIN_H,
+            }),
+        );
         let _ = win.show();
         let _ = win.set_focus();
         atomics.radial_visible.store(true, Ordering::Relaxed);
-        let _ = app.emit("radial-opened", serde_json::json!({ "edit": true }));
     }
 }
 
@@ -1919,7 +2046,9 @@ fn set_editing_mode(
 ) {
     state.atomics.editing_mode.store(editing, Ordering::Relaxed);
     if editing {
+        *state.radial_bounds.lock().unwrap() = None;
         if let Some(win) = app.get_webview_window("radial") {
+            let _ = win.set_size(tauri::LogicalSize::new(LAYOUT_WIN_W, LAYOUT_WIN_H));
             let _ = win.center();
             let _ = win.set_focus();
         }
@@ -1946,7 +2075,7 @@ fn open_settings(app: AppHandle, state: tauri::State<'_, Arc<AppState>>) {
 
 #[tauri::command]
 fn open_layout_mode(app: AppHandle, state: tauri::State<'_, Arc<AppState>>) {
-    show_radial_layout_mode(&app, &state.atomics);
+    show_radial_layout_mode(&app, &state.atomics, &state.radial_bounds);
 }
 
 #[tauri::command]
@@ -2262,10 +2391,12 @@ pub fn run() {
 
     let atomics = Arc::new(HookAtomics::new(&initial_config));
     let mru = Arc::new(Mutex::new(MruState::default()));
+    let radial_bounds = Arc::new(Mutex::new(None));
 
     let state = Arc::new(AppState {
         config: Mutex::new(initial_config),
         catalog_cache: Mutex::new(None),
+        radial_bounds: Arc::clone(&radial_bounds),
         atomics: Arc::clone(&atomics),
         mru: Arc::clone(&mru),
         _instance_guard: instance_guard,
@@ -2334,7 +2465,9 @@ pub fn run() {
                 .expect("failed to load BBB tray icon");
 
             let atomics_tray_click = Arc::clone(&state_for_setup.atomics);
+            let bounds_tray_click = Arc::clone(&state_for_setup.radial_bounds);
             let atomics_tray_menu = Arc::clone(&state_for_setup.atomics);
+            let bounds_tray_menu = Arc::clone(&state_for_setup.radial_bounds);
 
             let _tray = TrayIconBuilder::with_id("bbb-tray")
                 .icon(tray_icon)
@@ -2348,11 +2481,11 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        show_radial_layout_mode(tray.app_handle(), &atomics_tray_click);
+                        show_radial_layout_mode(tray.app_handle(), &atomics_tray_click, &bounds_tray_click);
                     }
                 })
                 .on_menu_event(move |app, event| match event.id.as_ref() {
-                    "layout" => show_radial_layout_mode(app, &atomics_tray_menu),
+                    "layout" => show_radial_layout_mode(app, &atomics_tray_menu, &bounds_tray_menu),
                     "settings" => open_settings_window(app, &atomics_tray_menu),
                     "folder" => open_config_dir(),
                     "quit" => app.exit(0),
@@ -2363,7 +2496,7 @@ pub fn run() {
             if open_settings_on_start {
                 open_settings_window(app.handle(), &state_for_setup.atomics);
             } else if open_layout_on_start {
-                show_radial_layout_mode(app.handle(), &state_for_setup.atomics);
+                show_radial_layout_mode(app.handle(), &state_for_setup.atomics, &state_for_setup.radial_bounds);
             }
 
             // 0. Ableton Live process watchdog (auto-exit when Ableton closes)
@@ -2419,6 +2552,7 @@ pub fn run() {
             let (tx, rx) = mpsc::channel::<HookAction>();
             let app_worker = app.handle().clone();
             let atomics_worker = Arc::clone(&state_for_setup.atomics);
+            let bounds_worker = Arc::clone(&state_for_setup.radial_bounds);
             let mru_worker = Arc::clone(&state_for_setup.mru);
 
             thread::spawn(move || {
@@ -2429,7 +2563,7 @@ pub fn run() {
                                 hide_radial_window(&app_worker, &atomics_worker);
                             } else if is_ableton_active() {
                                 thread::sleep(Duration::from_millis(20));
-                                show_radial_at_cursor(&app_worker, &atomics_worker, x, y);
+                                show_radial_at_cursor(&app_worker, &atomics_worker, &bounds_worker, x, y);
                             }
                         }
                         HookAction::EscPressed { shift, seq } => {

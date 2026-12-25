@@ -2,11 +2,17 @@ const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
 const MAX_ITEMS = 12;
-const CX = 300;
-const CY = 264;
+const LAYOUT_W = 600;
+const LAYOUT_H = 620;
+const LAYOUT_CX = 300;
+const LAYOUT_CY = 264;
 const R_INNER = 50;
 const R_OUTER = 154;
-const R_PTR_MAX = 228;
+
+let winW = LAYOUT_W;
+let winH = LAYOUT_H;
+let CX = LAYOUT_CX;
+let CY = LAYOUT_CY;
 
 const PALETTE = [
   "#e4e4e7",
@@ -30,6 +36,8 @@ const ABLETON_COLORS = [
 ];
 
 // DOM
+const stageEl = document.getElementById("stage");
+const radialSvg = document.getElementById("radial-svg");
 const guideLayer = document.getElementById("guide-layer");
 const slicesLayer = document.getElementById("slices-layer");
 const pointerLayer = document.getElementById("pointer-layer");
@@ -85,6 +93,12 @@ let hubDragActive = false;
 
 // Insert drag-and-drop state
 let dragState = null;
+
+// Native-VSync rAF pointer coalescing (automatically matches any monitor Hz / VRR)
+let pendingPointer = null;
+let pointerRafId = 0;
+let lastPtrLen = -1;
+let lastPtrColor = "";
 
 // Search state
 let searchColorFilter = null;
@@ -170,6 +184,16 @@ function syncItemUids(count) {
 // Center Hub Preview & Directional Stick Pointer
 // =========================================================================
 
+function applyCanvasGeometry() {
+  stageEl.style.width = `${winW}px`;
+  stageEl.style.height = `${winH}px`;
+  radialSvg.setAttribute("viewBox", `0 0 ${winW} ${winH}`);
+  radialSvg.style.width = `${winW}px`;
+  radialSvg.style.height = `${winH}px`;
+  centerHub.style.left = `${CX - 48}px`;
+  centerHub.style.top = `${CY - 48}px`;
+}
+
 function showPreview(label, subText) {
   hubLabel.textContent = label || "";
   if (subText) {
@@ -186,27 +210,35 @@ function clearPreview() {
   centerHub.classList.remove("previewing");
 }
 
+function cancelPointerRaf() {
+  pendingPointer = null;
+  if (pointerRafId) {
+    cancelAnimationFrame(pointerRafId);
+    pointerRafId = 0;
+  }
+}
+
 function hidePointerStick() {
   pointerLayer.classList.remove("visible");
 }
 
 function updatePointerStick(deg, dist, color) {
-  const start = polarToCartesian(CX, CY, R_INNER - 2, deg);
-  const tipDist = Math.max(R_INNER + 16, Math.min(dist, R_PTR_MAX));
-  const tip = polarToCartesian(CX, CY, tipDist, deg);
-
-  ptrLine.setAttribute("x1", start.x.toFixed(2));
-  ptrLine.setAttribute("y1", start.y.toFixed(2));
-  ptrLine.setAttribute("x2", tip.x.toFixed(2));
-  ptrLine.setAttribute("y2", tip.y.toFixed(2));
-
-  ptrHalo.setAttribute("cx", tip.x.toFixed(2));
-  ptrHalo.setAttribute("cy", tip.y.toFixed(2));
-
-  ptrTip.setAttribute("cx", tip.x.toFixed(2));
-  ptrTip.setAttribute("cy", tip.y.toFixed(2));
-  ptrTip.setAttribute("fill", color || "#ffffff");
-
+  // Short directional needle (60..74px): shorter than items (154px) & cleanly below text (~102px)
+  const t = Math.min(1, Math.max(0, (dist - R_INNER) / 90));
+  const tipLen = Math.round(60 + t * 14);
+  if (tipLen !== lastPtrLen) {
+    lastPtrLen = tipLen;
+    const neg = String(-tipLen);
+    ptrLine.setAttribute("y2", neg);
+    ptrHalo.setAttribute("cy", neg);
+    ptrTip.setAttribute("cy", neg);
+  }
+  const fillCol = color || "#ffffff";
+  if (fillCol !== lastPtrColor) {
+    lastPtrColor = fillCol;
+    ptrTip.setAttribute("fill", fillCol);
+  }
+  pointerLayer.style.transform = `translate3d(${CX}px, ${CY}px, 0) rotate(${deg.toFixed(2)}deg)`;
   pointerLayer.classList.add("visible");
 }
 
@@ -217,6 +249,7 @@ function updatePointerStick(deg, dist, color) {
 function triggerLoadItem(item) {
   if (!item || loadPending) return;
   loadPending = true;
+  cancelPointerRaf();
   hidePointerStick();
   invoke("load_plugin", {
     query: item.search_query,
@@ -312,6 +345,7 @@ function rebuildWheel() {
     if (editMode && selectedSlot === 0) cls += " selected";
     g.setAttribute("class", cls);
     g.dataset.uid = String(uid);
+    g.style.transformOrigin = `${CX}px ${CY}px`;
 
     const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
     path.setAttribute("d", describeFullDonut(CX, CY, R_INNER, R_OUTER));
@@ -375,6 +409,7 @@ function rebuildWheel() {
     if (editMode && selectedSlot === idx) cls += " selected";
     g.setAttribute("class", cls);
     g.dataset.uid = String(uid);
+    g.style.transformOrigin = `${CX}px ${CY}px`;
 
     const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
     path.setAttribute("d", wedgeD);
@@ -501,17 +536,21 @@ function updateNormalDirection(clientX, clientY) {
   }
 }
 
-document.addEventListener("pointermove", (e) => {
+function processPointerFrame() {
+  pointerRafId = 0;
+  if (!pendingPointer) return;
+  const { x, y } = pendingPointer;
+  pendingPointer = null;
+
   // Layout Mode: Insert Drag-and-Drop with live animated reflow
   if (dragState) {
-    const moved = Math.hypot(e.clientX - dragState.startX, e.clientY - dragState.startY);
+    const moved = Math.hypot(x - dragState.startX, y - dragState.startY);
     if (!dragState.dragging && moved >= 6) {
       dragState.dragging = true;
       document.body.classList.add("is-dragging");
       dragGhostDot.style.background = dragState.item.color || "#e4e4e7";
       dragGhostLabel.textContent = dragState.item.label;
       dragGhost.classList.add("visible");
-      // Highlight dragged slice as ghost immediately
       const node = sliceNodes.get(dragState.uid);
       if (node) {
         node.g.classList.remove("selected");
@@ -520,9 +559,8 @@ document.addEventListener("pointermove", (e) => {
       showPreview(dragState.item.label, `#${dragState.fromIdx + 1}`);
     }
     if (dragState.dragging) {
-      dragGhost.style.left = `${e.clientX}px`;
-      dragGhost.style.top = `${e.clientY}px`;
-      const { deg, dist } = pointToAngleAndDist(e.clientX, e.clientY);
+      dragGhost.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -50%)`;
+      const { deg, dist } = pointToAngleAndDist(x, y);
       const count = itemUids.length;
       if (dist > R_INNER * 0.65 && dist < R_OUTER + 115 && count >= 2) {
         const nextTarget = angleToSliceIndex(deg, count);
@@ -538,7 +576,14 @@ document.addEventListener("pointermove", (e) => {
   }
 
   if (!editMode) {
-    updateNormalDirection(e.clientX, e.clientY);
+    updateNormalDirection(x, y);
+  }
+}
+
+document.addEventListener("pointermove", (e) => {
+  pendingPointer = { x: e.clientX, y: e.clientY };
+  if (!pointerRafId) {
+    pointerRafId = requestAnimationFrame(processPointerFrame);
   }
 });
 
@@ -625,15 +670,24 @@ window.addEventListener("pointercancel", () => {
 // Layout Mode & Bottom Dock
 // =========================================================================
 
-function enterEditMode(initialDock = "search") {
+async function enterEditMode(initialDock = "search", alreadySized = false) {
   editMode = true;
   loadPending = false;
   hubDragActive = false;
   hoveredIdx = -1;
+  cancelPointerRaf();
   hidePointerStick();
   clearPreview();
   document.body.classList.add("edit-mode");
-  invoke("set_editing_mode", { editing: true });
+  winW = LAYOUT_W;
+  winH = LAYOUT_H;
+  CX = LAYOUT_CX;
+  CY = LAYOUT_CY;
+  applyCanvasGeometry();
+  if (!alreadySized) {
+    await invoke("set_editing_mode", { editing: true });
+  }
+  applyCanvasGeometry();
   rebuildWheel();
   openDock(initialDock);
 }
@@ -643,6 +697,7 @@ function exitEditMode(hideAfter = true) {
   dragState = null;
   selectedSlot = null;
   dockMode = "none";
+  cancelPointerRaf();
   hidePointerStick();
   document.body.classList.remove("edit-mode", "is-dragging");
   dragGhost.classList.remove("visible");
@@ -972,6 +1027,7 @@ btnSlotDel.addEventListener("click", () => {
 
 window.addEventListener("blur", () => {
   if (!editMode) {
+    cancelPointerRaf();
     hidePointerStick();
     invoke("hide_menu");
   }
@@ -1024,7 +1080,8 @@ async function init() {
   });
 
   await listen("radial-opened", (event) => {
-    const isEdit = Boolean(event.payload && event.payload.edit);
+    const p = event.payload || {};
+    const isEdit = Boolean(p.edit);
     loadPending = false;
     hubDragActive = false;
     hoveredIdx = -1;
@@ -1032,12 +1089,21 @@ async function init() {
     clearPreview();
 
     if (isEdit) {
-      enterEditMode("search");
+      enterEditMode("search", true);
     } else {
       editMode = false;
       document.body.classList.remove("edit-mode", "is-dragging");
       searchPanel.classList.remove("active");
       editPanel.classList.remove("active");
+
+      winW = Number(p.winW) || window.innerWidth || LAYOUT_W;
+      winH = Number(p.winH) || window.innerHeight || LAYOUT_H;
+      const rawCx = typeof p.cx === "number" ? p.cx : winW / 2;
+      const rawCy = typeof p.cy === "number" ? p.cy : winH / 2;
+      const pad = R_OUTER + 24;
+      CX = Math.max(pad, Math.min(winW - pad, rawCx));
+      CY = Math.max(pad, Math.min(winH - pad, rawCy));
+      applyCanvasGeometry();
       rebuildWheel();
     }
   });

@@ -1,8 +1,9 @@
-# BBB_Bridge v0.6.2 - Ableton Live Remote Script for BBB Extension
+# BBB_Bridge v0.6.5 - Ableton Live Remote Script for BBB Extension
 # Single-threaded, non-blocking UDP server (127.0.0.1:41955) running safely on Live's main thread.
 
 from __future__ import absolute_import, unicode_literals
 import errno
+import io
 import json
 import os
 import socket
@@ -15,7 +16,7 @@ try:
 except ImportError:
     from ableton.v2.control_surface import ControlSurface
 
-BRIDGE_VERSION = "0.6.2"
+BRIDGE_VERSION = "0.6.5"
 UDP_HOST = "127.0.0.1"
 UDP_PORT = 41955
 INSTANCE_PORT = 41956
@@ -115,7 +116,7 @@ class BBBBridge(ControlSurface):
             meta_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bridge_meta.json")
             if not os.path.exists(meta_path):
                 return
-            with open(meta_path, "r") as f:
+            with io.open(meta_path, "r", encoding="utf-8") as f:
                 meta = json.loads(f.read())
             if not meta.get("sync_with_ableton", True):
                 return
@@ -126,12 +127,15 @@ class BBBBridge(ControlSurface):
                 return
 
             if sys.platform.startswith("win"):
-                # DETACHED_PROCESS (0x00000008) | CREATE_NO_WINDOW (0x08000000)
-                subprocess.Popen(
-                    [exe_path, "--from-ableton"],
-                    creationflags=0x08000008,
-                    close_fds=True,
-                )
+                try:
+                    # CREATE_NEW_PROCESS_GROUP (0x00000200) - valid for GUI apps
+                    subprocess.Popen(
+                        [exe_path, "--from-ableton"],
+                        creationflags=0x00000200,
+                        close_fds=True,
+                    )
+                except Exception:
+                    os.startfile(exe_path)
             elif sys.platform == "darwin":
                 marker = ".app/Contents/MacOS/"
                 if marker in exe_path:
@@ -315,32 +319,147 @@ class BBBBridge(ControlSurface):
         if keep_pitch < 127:
             self._remove_pitch_range(clip, keep_pitch + 1, 127 - keep_pitch, start_t, span_t)
 
+    def _same_live_obj(self, a, b):
+        if a is None or b is None:
+            return False
+        try:
+            if a == b:
+                return True
+        except Exception:
+            pass
+        pa = getattr(a, "_live_ptr", None)
+        pb = getattr(b, "_live_ptr", None)
+        return pa is not None and pb is not None and pa == pb
+
+    def _is_drum_rack(self, dev):
+        if dev is None:
+            return False
+        try:
+            if getattr(dev, "can_have_drum_pads", False):
+                return True
+        except Exception:
+            pass
+        try:
+            if getattr(dev, "class_name", "") == "DrumGroupDevice":
+                return True
+        except Exception:
+            pass
+        try:
+            pads = getattr(dev, "drum_pads", None)
+            if pads is not None and len(list(pads)) > 0:
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _find_drum_racks_in_list(self, devices, prefix_path, incoming_chain_idx):
+        found = []
+        for idx, dev in enumerate(list(devices)):
+            cur_path = prefix_path + [(incoming_chain_idx, idx)]
+            if self._is_drum_rack(dev):
+                found.append((dev, cur_path))
+                continue
+            try:
+                has_chains = bool(getattr(dev, "can_have_chains", False))
+            except Exception:
+                has_chains = False
+            if has_chains:
+                try:
+                    chains = list(getattr(dev, "chains", []))
+                except Exception:
+                    chains = []
+                for c_idx, ch in enumerate(chains):
+                    try:
+                        sub_devs = list(ch.devices)
+                    except Exception:
+                        sub_devs = []
+                    found.extend(self._find_drum_racks_in_list(sub_devs, cur_path, c_idx))
+        return found
+
+    def _find_drum_rack_on_track(self, track):
+        try:
+            top_devs = list(track.devices)
+        except Exception:
+            top_devs = []
+        found = self._find_drum_racks_in_list(top_devs, [], None)
+        if not found:
+            return None, None
+        sel_dev = None
+        try:
+            sel_dev = track.view.selected_device
+        except Exception:
+            pass
+        if sel_dev is not None:
+            for dev, path in found:
+                if self._same_live_obj(dev, sel_dev):
+                    return dev, path
+        return found[0]
+
+    def _resolve_device_path(self, track, path):
+        cur_devices = list(track.devices)
+        dev = None
+        for chain_idx, dev_idx in path:
+            if chain_idx is not None:
+                if dev is None:
+                    return None
+                chains = list(getattr(dev, "chains", []))
+                if chain_idx >= len(chains):
+                    return None
+                cur_devices = list(chains[chain_idx].devices)
+            if dev_idx >= len(cur_devices):
+                return None
+            dev = cur_devices[dev_idx]
+        return dev
+
     def _cmd_split_drum_rack(self):
         song = self.song()
-        orig_track = song.view.selected_track
-        if orig_track is None:
+        sel_track = song.view.selected_track
+        if sel_track is None:
             return {"ok": False, "error": "no_track", "message": "선택된 트랙이 없습니다."}
 
         tracks = list(song.tracks)
+        orig_track = None
         orig_idx = -1
         for i, t in enumerate(tracks):
-            if t == orig_track:
+            if self._same_live_obj(t, sel_track):
+                orig_track = t
                 orig_idx = i
                 break
 
-        if orig_idx < 0 or not getattr(orig_track, "has_midi_input", False):
+        if orig_idx < 0 or orig_track is None:
             return {"ok": False, "error": "not_midi_track", "message": "Drum Rack MIDI 트랙을 선택하세요."}
 
-        drum_rack = None
-        drum_rack_idx = -1
-        for i, dev in enumerate(list(orig_track.devices)):
-            if getattr(dev, "can_have_drum_pads", False):
-                drum_rack = dev
-                drum_rack_idx = i
-                break
+        drum_rack, drum_path = self._find_drum_rack_on_track(orig_track)
 
-        if drum_rack is None:
-            return {"ok": False, "error": "no_drum_rack", "message": "선택된 트랙에 Drum Rack이 없습니다."}
+        # If a Group Track header is selected, look for a Drum Rack on its child tracks
+        if drum_rack is None and getattr(orig_track, "is_foldable", False):
+            for i, t in enumerate(tracks):
+                if self._same_live_obj(getattr(t, "group_track", None), orig_track):
+                    cand_rack, cand_path = self._find_drum_rack_on_track(t)
+                    if cand_rack is not None:
+                        orig_track = t
+                        orig_idx = i
+                        drum_rack = cand_rack
+                        drum_path = cand_path
+                        break
+
+        if drum_rack is None or not drum_path:
+            tname = (getattr(orig_track, "name", "") or "트랙").strip()
+            try:
+                dnames = [getattr(d, "name", "?") for d in list(orig_track.devices)[:3]]
+            except Exception:
+                dnames = []
+            dev_info = ", ".join(dnames) if dnames else "없음"
+            return {
+                "ok": False,
+                "error": "no_drum_rack",
+                "message": "'{}'에 Drum Rack 없음 (장치: {})".format(tname, dev_info),
+            }
+
+        if not getattr(orig_track, "has_midi_input", False):
+            return {"ok": False, "error": "not_midi_track", "message": "Drum Rack MIDI 트랙을 선택하세요."}
+
+        drum_rack_idx = drum_path[0][1]
 
         populated_pads = []
         for p in list(drum_rack.drum_pads):
@@ -406,16 +525,15 @@ class BBBBridge(ControlSurface):
                 song.duplicate_track(orig_idx)
                 new_track = song.tracks[orig_idx + 1]
 
-                # 1. Keep only this pad inside the duplicated Drum Rack
-                if drum_rack_idx < len(new_track.devices):
-                    new_rack = new_track.devices[drum_rack_idx]
-                    if getattr(new_rack, "can_have_drum_pads", False):
-                        for p in list(new_rack.drum_pads):
-                            try:
-                                if int(p.note) != pad_note and len(p.chains) > 0:
-                                    p.delete_all_chains()
-                            except Exception:
-                                pass
+                # 1. Keep only this pad inside the duplicated Drum Rack (supports nested racks)
+                new_rack = self._resolve_device_path(new_track, drum_path)
+                if new_rack is not None and self._is_drum_rack(new_rack):
+                    for p in list(new_rack.drum_pads):
+                        try:
+                            if int(p.note) != pad_note and len(p.chains) > 0:
+                                p.delete_all_chains()
+                        except Exception:
+                            pass
 
                 # 2. Remove post-rack bus effects on split tracks (kept intact on muted original)
                 for dev_i in range(len(new_track.devices) - 1, drum_rack_idx, -1):
@@ -499,12 +617,12 @@ class BBBBridge(ControlSurface):
         by_uri = {}
 
         roots = [
-            ("plugins", getattr(browser, "plugins", None), 4, False),
             ("audio_effects", getattr(browser, "audio_effects", None), 2, False),
             ("instruments", getattr(browser, "instruments", None), 2, False),
             ("midi_effects", getattr(browser, "midi_effects", None), 2, False),
-            ("max_for_live", getattr(browser, "max_for_live", None), 3, False),
             ("drums", getattr(browser, "drums", None), 2, False),
+            ("max_for_live", getattr(browser, "max_for_live", None), 3, False),
+            ("plugins", getattr(browser, "plugins", None), 4, False),
             ("colors", getattr(browser, "colors", None), 2, False),
             ("user_library", getattr(browser, "user_library", None), 4, True),
         ]
@@ -625,7 +743,7 @@ class BBBBridge(ControlSurface):
         else:
             if not is_nested:
                 score += 60
-            if root in ("plugins", "audio_effects", "instruments", "midi_effects", "max_for_live"):
+            if root in ("plugins", "audio_effects", "instruments", "midi_effects", "drums", "max_for_live"):
                 score += 50
             elif root == "colors":
                 score += 40
