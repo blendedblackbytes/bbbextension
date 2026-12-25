@@ -34,7 +34,7 @@ pub fn save_config(
     mut new_config: AppConfig,
 ) -> Result<AppConfig, String> {
     if new_config.items.len() > MAX_ITEMS {
-        return Err(format!("최대 {}개", MAX_ITEMS));
+        return Err(format!("Max {} items", MAX_ITEMS));
     }
     normalize_config(&mut new_config);
     save_config_to_disk(&new_config)?;
@@ -108,7 +108,7 @@ pub async fn install_ableton_bridge(
     tauri::async_runtime::spawn_blocking(move || {
         let custom_lib = cfg_snapshot.ableton_user_library.as_deref();
         let target = bridge_script_target_path(custom_lib)
-            .ok_or_else(|| "User Library 경로를 찾을 수 없습니다.".to_string())?;
+            .ok_or_else(|| "User Library not found".to_string())?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
@@ -134,13 +134,13 @@ pub async fn split_drum_rack(
                     let count = resp.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
                     ActionResult {
                         ok: true,
-                        message: format!("{}개 트랙 분리 완료", count),
+                        message: format!("{} tracks split", count),
                     }
                 } else {
                     let msg = resp
                         .get("message")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("드럼 랙을 분리할 수 없습니다.");
+                        .unwrap_or("Unable to split Drum Rack");
                     ActionResult {
                         ok: false,
                         message: msg.to_string(),
@@ -149,7 +149,7 @@ pub async fn split_drum_rack(
             }
             Err(_) => ActionResult {
                 ok: false,
-                message: "Ableton 브릿지 미연결".to_string(),
+                message: "Bridge offline".to_string(),
             },
         }
     })
@@ -157,7 +157,7 @@ pub async fn split_drum_rack(
     .map_err(|e| e.to_string())?;
 
     if res.ok {
-        window::hide_radial_window(&app, &atomics);
+        window::request_close_radial(&app, &atomics);
         platform::focus_ableton_main_window();
     }
     Ok(res)
@@ -170,7 +170,7 @@ pub async fn refresh_bridge_cache() -> Result<u64, String> {
         if resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
             Ok(resp.get("count").and_then(|v| v.as_u64()).unwrap_or(0))
         } else {
-            Err("캐시 갱신 실패".to_string())
+            Err("Cache refresh failed".to_string())
         }
     })
     .await
@@ -315,7 +315,7 @@ pub async fn search_catalog(
 
 #[tauri::command]
 pub fn load_plugin(
-    app: AppHandle,
+    _app: AppHandle,
     state: tauri::State<'_, Arc<AppState>>,
     query: String,
     label: Option<String>,
@@ -334,7 +334,9 @@ pub fn load_plugin(
     };
     let idx = result_index.unwrap_or(1).clamp(1, 15);
 
-    window::hide_radial_window(&app, &state.atomics);
+    // Mark hidden immediately; WebView plays the crisp collapse-to-center animation then invokes hide_menu
+    state.atomics.radial_visible.store(false, Ordering::Relaxed);
+    state.atomics.editing_mode.store(false, Ordering::Relaxed);
 
     thread::spawn(move || {
         execute_plugin_load(

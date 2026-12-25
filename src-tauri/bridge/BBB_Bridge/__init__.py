@@ -1,4 +1,4 @@
-# BBB_Bridge v0.6.7 - Ableton Live Remote Script for BBB Extension
+# BBB_Bridge v0.6.8 - Ableton Live Remote Script for BBB Extension
 # Single-threaded, non-blocking UDP server (127.0.0.1:41955) running safely on Live's main thread.
 
 from __future__ import absolute_import, unicode_literals
@@ -16,7 +16,7 @@ try:
 except ImportError:
     from ableton.v2.control_surface import ControlSurface
 
-BRIDGE_VERSION = "0.6.7"
+BRIDGE_VERSION = "0.6.8"
 UDP_HOST = "127.0.0.1"
 UDP_PORT = 41955
 INSTANCE_PORT = 41956
@@ -480,7 +480,7 @@ class BBBBridge(ControlSurface):
         song = self.song()
         sel_track = song.view.selected_track
         if sel_track is None:
-            return {"ok": False, "error": "no_track", "message": "선택된 트랙이 없습니다."}
+            return {"ok": False, "error": "no_track", "message": "No track selected"}
 
         tracks = list(song.tracks)
         orig_track = None
@@ -492,7 +492,7 @@ class BBBBridge(ControlSurface):
                 break
 
         if orig_idx < 0 or orig_track is None:
-            return {"ok": False, "error": "not_midi_track", "message": "Drum Rack MIDI 트랙을 선택하세요."}
+            return {"ok": False, "error": "not_midi_track", "message": "Select a Drum Rack MIDI track"}
 
         drum_rack, drum_path = self._find_drum_rack_on_track(orig_track)
 
@@ -509,20 +509,20 @@ class BBBBridge(ControlSurface):
                         break
 
         if drum_rack is None or not drum_path:
-            tname = (getattr(orig_track, "name", "") or "트랙").strip()
+            tname = (getattr(orig_track, "name", "") or "Track").strip()
             try:
                 dnames = [getattr(d, "name", "?") for d in list(orig_track.devices)[:3]]
             except Exception:
                 dnames = []
-            dev_info = ", ".join(dnames) if dnames else "없음"
+            dev_info = ", ".join(dnames) if dnames else "none"
             return {
                 "ok": False,
                 "error": "no_drum_rack",
-                "message": "'{}'에 Drum Rack 없음 (장치: {})".format(tname, dev_info),
+                "message": "No Drum Rack on '{}' ({})".format(tname, dev_info),
             }
 
         if not getattr(orig_track, "has_midi_input", False):
-            return {"ok": False, "error": "not_midi_track", "message": "Drum Rack MIDI 트랙을 선택하세요."}
+            return {"ok": False, "error": "not_midi_track", "message": "Select a Drum Rack MIDI track"}
 
         drum_rack_idx = drum_path[0][1]
 
@@ -535,9 +535,9 @@ class BBBBridge(ControlSurface):
                 continue
 
         if len(populated_pads) == 0:
-            return {"ok": False, "error": "empty_drum_rack", "message": "비어 있는 Drum Rack입니다."}
+            return {"ok": False, "error": "empty_drum_rack", "message": "Drum Rack is empty"}
         if len(populated_pads) == 1:
-            return {"ok": False, "error": "single_pad", "message": "분리할 패드가 1개뿐입니다."}
+            return {"ok": False, "error": "single_pad", "message": "Only 1 pad to split"}
 
         # Collect all MIDI pitches used in Session + Arrangement clips on this track
         used_pitches = set()
@@ -573,9 +573,9 @@ class BBBBridge(ControlSurface):
                 return {
                     "ok": False,
                     "error": "single_choke_group",
-                    "message": "모든 패드가 같은 Choke 그룹이라 분리할 트랙이 1개뿐입니다.",
+                    "message": "All pads share one choke group",
                 }
-            return {"ok": False, "error": "single_pad", "message": "분리할 패드가 1개뿐입니다."}
+            return {"ok": False, "error": "single_pad", "message": "Only 1 pad to split"}
 
         track_specs = []
         choke_grouped_count = 0

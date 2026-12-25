@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="ko">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -9,11 +9,25 @@
 <body>
   <header class="head">
     <div class="brand">
-      <div class="logo-box"><img src="assets/bbb-logo.svg" alt="BBB" /></div>
+      <div class="brand-glyph" aria-hidden="true">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <circle cx="12" cy="12" r="9" />
+          <circle cx="12" cy="12" r="3" />
+          <line x1="12" y1="3" x2="12" y2="9" />
+          <line x1="19.8" y1="16.5" x2="14.6" y2="13.5" />
+          <line x1="4.2" y1="16.5" x2="9.4" y2="13.5" />
+        </svg>
+      </div>
       <span class="title">BBB Extension</span>
-      <span id="app-ver" class="ver">0.6.7</span>
+      <span id="app-ver" class="ver">0.6.8</span>
     </div>
-    <button id="btn-layout" class="btn-solid">배치 모드</button>
+    <button id="btn-layout" class="btn-solid btn-icon-text" title="Open Radial Layout">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="9" />
+        <circle cx="12" cy="12" r="3" />
+      </svg>
+      <span>Layout</span>
+    </button>
   </header>
 
   <main class="list">
@@ -21,16 +35,27 @@
     <div class="card">
       <div class="row">
         <span class="label">Ableton Bridge</span>
-        <span id="bridge-badge" class="status-pill"><i class="sdot"></i><span id="bridge-txt">확인 중</span></span>
+        <span id="bridge-badge" class="status-pill"><i class="sdot"></i><span id="bridge-txt">Checking</span></span>
       </div>
       <div class="btn-row">
-        <button id="btn-install" class="btn-solid grow">설치</button>
-        <button id="btn-check" class="btn-ghost">확인</button>
-        <button id="btn-cache" class="btn-ghost">캐시</button>
+        <button id="btn-install" class="btn-solid grow">Install</button>
+        <button id="btn-check" class="btn-ghost icon-only" title="Check Connection" aria-label="Check Connection">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+          </svg>
+        </button>
+        <button id="btn-cache" class="btn-ghost icon-only" title="Refresh Browser Cache" aria-label="Refresh Browser Cache">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+            <path d="M3 3v5h5" />
+            <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+            <path d="M16 16h5v5" />
+          </svg>
+        </button>
       </div>
-      <div id="bridge-hint" class="mini-code" style="display:none;">Preferences → Link, Tempo &amp; MIDI → Control Surface → <code>BBB_Bridge</code></div>
-      <div class="row" style="margin-top:2px;">
-        <span class="label">Live와 함께 실행 / 종료</span>
+      <div id="bridge-hint" class="mini-code" style="display:none;">Preferences &rarr; Link, Tempo &amp; MIDI &rarr; Control Surface &rarr; <code>BBB_Bridge</code></div>
+      <div class="row sep-top">
+        <span class="label">Sync with Live</span>
         <label class="switch">
           <input id="pref-sync-ableton" type="checkbox" />
           <span class="slider"></span>
@@ -38,13 +63,13 @@
       </div>
     </div>
 
-    <!-- Trigger & Flick -->
+    <!-- Trigger -->
     <div class="card">
       <div class="row">
-        <span class="label">호출</span>
+        <span class="label">Trigger</span>
         <select id="pref-trigger" class="ctrl">
-          <option value="middle_click">휠 클릭</option>
-          <option value="alt_right_click">Alt + 우클릭</option>
+          <option value="middle_click">Middle Click</option>
+          <option value="alt_right_click">Alt + Right Click</option>
         </select>
       </div>
     </div>
@@ -52,18 +77,18 @@
     <!-- Esc Plugin Closing -->
     <div class="card">
       <div class="row">
-        <span class="label">Esc 역순 닫기</span>
+        <span class="label">Esc Closes Plugin</span>
         <label class="switch">
           <input id="pref-esc" type="checkbox" />
           <span class="slider"></span>
         </label>
       </div>
       <div class="row">
-        <span class="label">전부 닫기</span>
+        <span class="label">Close All</span>
         <select id="pref-close-all" class="ctrl">
           <option value="shift_esc">Shift + Esc</option>
-          <option value="hold_esc">Esc 길게</option>
-          <option value="disabled">끄기</option>
+          <option value="hold_esc">Hold Esc</option>
+          <option value="disabled">Off</option>
         </select>
       </div>
     </div>
@@ -74,14 +99,23 @@
         <span class="label">User Library</span>
       </div>
       <div class="btn-row">
-        <input id="pref-userlib" class="input grow" type="text" placeholder="자동 감지" />
-        <button id="btn-save-lib" class="btn-ghost">저장</button>
+        <input id="pref-userlib" class="input grow" type="text" placeholder="Auto-detect" />
+        <button id="btn-save-lib" class="btn-ghost icon-only" title="Save Path" aria-label="Save Path">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="20 6 9 17 4 12" />
+          </svg>
+        </button>
       </div>
     </div>
   </main>
 
   <footer class="foot">
-    <button id="btn-folder" class="link-btn">설정 폴더</button>
+    <button id="btn-folder" class="link-btn" title="Open Config Folder">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+      </svg>
+      <span>Config</span>
+    </button>
     <span id="toast" class="toast"></span>
   </footer>
 

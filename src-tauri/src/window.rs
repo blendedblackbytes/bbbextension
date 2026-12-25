@@ -170,17 +170,58 @@ pub fn show_radial_layout_mode(
     }
     if let Some(win) = app.get_webview_window("radial") {
         atomics.editing_mode.store(true, Ordering::Relaxed);
-        *lock_unpoison(radial_bounds) = None;
-        let _ = win.set_size(tauri::LogicalSize::new(LAYOUT_WIN_W, LAYOUT_WIN_H));
-        let _ = win.center();
+
+        let cur_x = atomics.mouse_x.load(Ordering::Relaxed) as f64;
+        let cur_y = atomics.mouse_y.load(Ordering::Relaxed) as f64;
+
+        let (win_w, win_h, cx, cy) =
+            if let Some((mx, my, mw, mh, scale)) = find_monitor_for_cursor(&win, cur_x, cur_y) {
+                #[cfg(windows)]
+                let mh_safe = mh.saturating_sub(1).max(1);
+                #[cfg(not(windows))]
+                let mh_safe = mh;
+
+                let desired = (mx, my, mw, mh_safe);
+                let mut bounds_guard = lock_unpoison(radial_bounds);
+                if *bounds_guard != Some(desired) {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = win.set_position(tauri::LogicalPosition::new(
+                            mx as f64 / scale,
+                            my as f64 / scale,
+                        ));
+                        let _ = win.set_size(tauri::LogicalSize::new(
+                            mw as f64 / scale,
+                            mh_safe as f64 / scale,
+                        ));
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = win.set_position(tauri::PhysicalPosition::new(mx, my));
+                        let _ = win.set_size(tauri::PhysicalSize::new(mw, mh_safe));
+                    }
+                    *bounds_guard = Some(desired);
+                }
+                drop(bounds_guard);
+
+                let lw = mw as f64 / scale;
+                let lh = mh_safe as f64 / scale;
+                (lw, lh, lw / 2.0, lh / 2.0)
+            } else {
+                *lock_unpoison(radial_bounds) = None;
+                let _ = win.set_size(tauri::LogicalSize::new(LAYOUT_WIN_W, LAYOUT_WIN_H));
+                let _ = win.center();
+                (LAYOUT_WIN_W, LAYOUT_WIN_H, LAYOUT_CENTER_X, LAYOUT_CENTER_Y)
+            };
+
         let _ = app.emit(
             "radial-opened",
             serde_json::json!({
                 "edit": true,
-                "cx": LAYOUT_CENTER_X,
-                "cy": LAYOUT_CENTER_Y,
-                "winW": LAYOUT_WIN_W,
-                "winH": LAYOUT_WIN_H,
+                "cx": cx,
+                "cy": cy,
+                "winW": win_w,
+                "winH": win_h,
             }),
         );
         let _ = win.show();
@@ -192,16 +233,20 @@ pub fn show_radial_layout_mode(
 pub fn set_radial_editing_window(
     app: &AppHandle,
     atomics: &HookAtomics,
-    radial_bounds: &Mutex<Option<(i32, i32, u32, u32)>>,
+    _radial_bounds: &Mutex<Option<(i32, i32, u32, u32)>>,
     editing: bool,
 ) {
+    // Keep the full-monitor overlay in place so Edit Mode transitions seamlessly at (CX, CY)
     atomics.editing_mode.store(editing, Ordering::Relaxed);
     if editing {
-        *lock_unpoison(radial_bounds) = None;
         if let Some(win) = app.get_webview_window("radial") {
-            let _ = win.set_size(tauri::LogicalSize::new(LAYOUT_WIN_W, LAYOUT_WIN_H));
-            let _ = win.center();
             let _ = win.set_focus();
         }
     }
+}
+
+pub fn request_close_radial(app: &AppHandle, atomics: &HookAtomics) {
+    atomics.radial_visible.store(false, Ordering::Relaxed);
+    atomics.editing_mode.store(false, Ordering::Relaxed);
+    let _ = app.emit("radial-close", ());
 }

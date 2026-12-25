@@ -105,11 +105,11 @@ pub fn run() {
             }
         })
         .setup(move |app| {
-            let layout_i = MenuItem::with_id(app, "layout", "배치 모드", true, None::<&str>)?;
-            let settings_i = MenuItem::with_id(app, "settings", "설정", true, None::<&str>)?;
-            let folder_i = MenuItem::with_id(app, "folder", "설정 폴더", true, None::<&str>)?;
+            let layout_i = MenuItem::with_id(app, "layout", "Layout", true, None::<&str>)?;
+            let settings_i = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
+            let folder_i = MenuItem::with_id(app, "folder", "Config Folder", true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;
-            let quit_i = MenuItem::with_id(app, "quit", "종료", true, None::<&str>)?;
+            let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&layout_i, &settings_i, &folder_i, &sep, &quit_i])?;
 
             let tray_icon = Image::from_bytes(include_bytes!("../icons/tray.png"))

@@ -28,7 +28,7 @@ pub fn spawn_input_pipeline(
             match action {
                 HookAction::ToggleRadial { x, y } => {
                     if atomics_worker.radial_visible.load(Ordering::Relaxed) {
-                        window::hide_radial_window(&app_worker, &atomics_worker);
+                        window::request_close_radial(&app_worker, &atomics_worker);
                     } else if platform::is_ableton_active() {
                         thread::sleep(Duration::from_millis(20));
                         window::show_radial_at_cursor(
@@ -54,7 +54,7 @@ pub fn spawn_input_pipeline(
                                 let _ = app_worker.emit("radial-esc", ());
                             }
                         } else {
-                            window::hide_radial_window(&app_worker, &atomics_worker);
+                            window::request_close_radial(&app_worker, &atomics_worker);
                         }
                         continue;
                     }

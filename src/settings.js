@@ -76,22 +76,22 @@ async function checkBridge(showMsg = false) {
     bridgeBadge.classList.remove("ok", "warn", "off");
     if (st.connected) {
       bridgeBadge.classList.add("ok");
-      bridgeTxt.textContent = st.live_version ? `Live ${st.live_version}` : "연결됨";
+      bridgeTxt.textContent = st.live_version ? `Live ${st.live_version}` : "Connected";
       bridgeHint.style.display = "none";
-      btnInstall.textContent = st.up_to_date ? "재설치" : "업데이트";
-      if (showMsg) toast("연결됨");
+      btnInstall.textContent = st.up_to_date ? "Reinstall" : "Update";
+      if (showMsg) toast("Connected");
     } else if (st.installed) {
       bridgeBadge.classList.add("warn");
-      bridgeTxt.textContent = "미연결";
+      bridgeTxt.textContent = "Offline";
       bridgeHint.style.display = "block";
-      btnInstall.textContent = st.up_to_date ? "재설치" : "업데이트";
-      if (showMsg) toast("Live 미응답");
+      btnInstall.textContent = st.up_to_date ? "Reinstall" : "Update";
+      if (showMsg) toast("Live not responding");
     } else {
       bridgeBadge.classList.add("off");
-      bridgeTxt.textContent = "미설치";
+      bridgeTxt.textContent = "Not Installed";
       bridgeHint.style.display = "block";
-      btnInstall.textContent = "설치";
-      if (showMsg) toast("설치 필요");
+      btnInstall.textContent = "Install";
+      if (showMsg) toast("Install required");
     }
   } catch (_) {}
 }
@@ -101,7 +101,7 @@ btnInstall.addEventListener("click", async () => {
   try {
     await invoke("install_ableton_bridge");
     await checkBridge(false);
-    toast("설치 완료 (Live 재실행)");
+    toast("Installed (Restart Live)");
   } catch (e) {
     toast(String(e));
   } finally {
@@ -114,9 +114,9 @@ btnCheck.addEventListener("click", () => checkBridge(true));
 btnCache.addEventListener("click", async () => {
   try {
     const n = await invoke("refresh_bridge_cache");
-    toast(`캐시 ${n}개`);
+    toast(`Cache: ${n}`);
   } catch (_) {
-    toast("미연결");
+    toast("Offline");
   }
 });
 
@@ -128,31 +128,31 @@ btnLayout.addEventListener("click", async () => {
 prefSyncAbleton.addEventListener("change", () => {
   if (!config) return;
   config.sync_with_ableton = prefSyncAbleton.checked;
-  save("저장됨");
+  save("Saved");
 });
 
 prefTrigger.addEventListener("change", () => {
   if (!config) return;
   config.trigger = prefTrigger.value;
-  save("저장됨");
+  save("Saved");
 });
 
 prefEsc.addEventListener("change", () => {
   if (!config) return;
   config.esc_closes_plugin = prefEsc.checked;
-  save("저장됨");
+  save("Saved");
 });
 
 prefCloseAll.addEventListener("change", () => {
   if (!config) return;
   config.close_all_shortcut = prefCloseAll.value;
-  save("저장됨");
+  save("Saved");
 });
 
 btnSaveLib.addEventListener("click", async () => {
   if (!config) return;
   config.ableton_user_library = prefUserLib.value.trim() || null;
-  await save("저장됨");
+  await save("Saved");
   checkBridge(false);
 });
 

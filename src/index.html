@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="ko">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -8,52 +8,112 @@
 </head>
 <body>
   <div id="stage">
-    <!-- Top minimal bar (Layout Mode only) -->
-    <div id="layout-bar" class="layout-bar">
-      <button id="btn-add" class="bar-btn primary">+</button>
-      <span id="count-pill" class="bar-count">0 / 12</span>
-      <span class="bar-sep"></span>
-      <button id="btn-split-drum" class="bar-btn action" title="선택된 Drum Rack을 개별 MIDI 트랙으로 분리">드럼 분리</button>
-      <button id="btn-prefs" class="bar-btn" title="설정">⚙</button>
-      <button id="btn-done" class="bar-btn done">완료</button>
-    </div>
+    <!-- Anchor pinned to exact popup (CX, CY) -->
+    <div id="wheel-anchor" class="wheel-anchor closed">
 
-    <!-- Radial SVG (600x620 canvas, wheel centered at 300, 264) -->
-    <svg id="radial-svg" viewBox="0 0 600 620">
-      <g id="guide-layer"></g>
-      <g id="slices-layer"></g>
-      <g id="pointer-layer" class="pointer-layer">
-        <line id="ptr-line" class="ptr-line" x1="0" y1="-48" x2="0" y2="-70" />
-        <circle id="ptr-halo" class="ptr-halo" cx="0" cy="-70" r="8" />
-        <circle id="ptr-tip" class="ptr-tip" cx="0" cy="-70" r="4.6" />
-      </g>
-    </svg>
+      <!-- Floating status toast (relative to popup center) -->
+      <div id="radial-toast" class="radial-toast"></div>
 
-    <!-- Center Hub -->
-    <div id="center-hub">
-      <img id="hub-logo" src="assets/bbb-logo.svg" alt="BBB" />
-      <span id="hub-label"></span>
-      <span id="hub-sub"></span>
-      <button id="hub-edit-btn" title="배치 모드">✎</button>
-    </div>
-
-    <!-- Bottom dock (Layout Mode only) -->
-    <div id="bottom-dock" class="bottom-dock">
-      <div id="search-panel" class="dock-panel">
-        <div class="search-row">
-          <input id="search-input" type="text" placeholder="검색..." autocomplete="off" spellcheck="false" />
-          <div id="color-dots" class="color-dots"></div>
-        </div>
-        <div id="search-results" class="search-results"></div>
+      <!-- Minimal Icon-Only Top Bar (Edit Mode only) -->
+      <div id="layout-bar" class="layout-bar">
+        <button id="btn-add" class="bar-btn primary" title="Add Plugin" aria-label="Add Plugin">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round">
+            <line x1="12" y1="5" x2="12" y2="19" />
+            <line x1="5" y1="12" x2="19" y2="12" />
+          </svg>
+        </button>
+        <span id="count-pill" class="bar-count">0/12</span>
+        <span class="bar-sep"></span>
+        <button id="btn-split-drum" class="bar-btn action" title="Split Drum Rack" aria-label="Split Drum Rack">
+          <!-- Drum Rack 2x2 Pads -> Split Tracks icon -->
+          <svg class="icon-split" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="4" width="5.5" height="5.5" rx="1.2" />
+            <rect x="3" y="14.5" width="5.5" height="5.5" rx="1.2" />
+            <path d="M11 6.75h9" />
+            <path d="M17.5 4.25L20 6.75l-2.5 2.5" />
+            <path d="M11 12h9" />
+            <path d="M17.5 9.5L20 12l-2.5 2.5" />
+            <path d="M11 17.25h9" />
+            <path d="M17.5 14.75L20 17.25l-2.5 2.5" />
+          </svg>
+          <svg class="icon-spin" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+            <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+          </svg>
+        </button>
+        <button id="btn-prefs" class="bar-btn" title="Settings" aria-label="Settings">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3.2" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+        </button>
       </div>
 
-      <div id="edit-panel" class="dock-panel">
-        <div class="edit-row">
-          <input id="edit-label" type="text" placeholder="이름" autocomplete="off" spellcheck="false" />
-          <div id="edit-colors" class="color-dots"></div>
-          <button id="btn-slot-del" class="del-btn" title="삭제">×</button>
+      <!-- Wheel Body (scales strictly from popup center 210,210) -->
+      <div id="wheel-body" class="wheel-body">
+        <svg id="radial-svg" viewBox="0 0 420 420">
+          <g id="guide-layer">
+            <circle class="edit-ring" cx="210" cy="210" r="163" />
+          </g>
+          <g id="slices-layer"></g>
+          <g id="pointer-layer" class="pointer-layer">
+            <line id="ptr-line" class="ptr-line" x1="0" y1="-48" x2="0" y2="-70" />
+            <circle id="ptr-halo" class="ptr-halo" cx="0" cy="-70" r="8" />
+            <circle id="ptr-tip" class="ptr-tip" cx="0" cy="-70" r="4.5" />
+          </g>
+        </svg>
+
+        <!-- Center Hub: Edit icon (Normal) / Done check icon (Edit) / Plugin Preview (Hover) -->
+        <button id="center-hub" type="button" title="Edit" aria-label="Edit">
+          <span class="hub-icon hub-icon-edit" aria-hidden="true">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 20h9" />
+              <path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z" />
+            </svg>
+          </span>
+          <span class="hub-icon hub-icon-done" aria-hidden="true">
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="20 6 9 17 4 12" />
+            </svg>
+          </span>
+          <span id="hub-label"></span>
+          <span id="hub-sub"></span>
+        </button>
+      </div>
+
+      <!-- Bottom Dock (Edit Mode only, anchored below wheel) -->
+      <div id="bottom-dock" class="bottom-dock">
+        <div id="search-panel" class="dock-panel">
+          <div class="search-row">
+            <svg class="row-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="7.5" />
+              <line x1="20" y1="20" x2="16.4" y2="16.4" />
+            </svg>
+            <input id="search-input" type="text" placeholder="Search..." autocomplete="off" spellcheck="false" />
+            <div id="color-dots" class="color-dots"></div>
+          </div>
+          <div id="search-results" class="search-results"></div>
+        </div>
+
+        <div id="edit-panel" class="dock-panel">
+          <div class="edit-row">
+            <svg class="row-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
+            </svg>
+            <input id="edit-label" type="text" placeholder="Name" autocomplete="off" spellcheck="false" />
+            <div id="edit-colors" class="color-dots"></div>
+            <button id="btn-slot-del" class="del-btn" title="Remove" aria-label="Remove">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="3 6 5 6 21 6" />
+                <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+                <path d="M10 11v6" />
+                <path d="M14 11v6" />
+                <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+              </svg>
+            </button>
+          </div>
         </div>
       </div>
+
     </div>
 
     <!-- Drag ghost pill -->
@@ -61,7 +121,6 @@
       <span id="drag-ghost-dot" class="dot"></span>
       <span id="drag-ghost-label"></span>
     </div>
-    <div id="radial-toast" class="radial-toast"></div>
   </div>
   <script src="main.js"></script>
 </body>

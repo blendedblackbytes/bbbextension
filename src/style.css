@@ -11,7 +11,7 @@ html, body {
   height: 100vh;
   background: transparent;
   overflow: hidden;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Pretendard", Roboto, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", Roboto, sans-serif;
 }
 
 #stage {
@@ -20,28 +20,99 @@ html, body {
   height: 100vh;
 }
 
+/* =========================================================================
+   Wheel Anchor (Positioned at exact popup CX, CY on full-monitor overlay)
+   ========================================================================= */
+
+.wheel-anchor {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  will-change: transform;
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.wheel-anchor.no-move-anim {
+  transition: none;
+}
+
+/* Wheel Body — Open/Close & Edit Tap strictly around popup center (210, 210) */
+.wheel-body {
+  position: absolute;
+  left: -210px;
+  top: -210px;
+  width: 420px;
+  height: 420px;
+  transform-origin: 210px 210px;
+  will-change: transform, opacity;
+  opacity: 1;
+  transform: scale(1);
+  transition:
+    transform 135ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 110ms ease;
+}
+
+.wheel-anchor.opening .wheel-body {
+  opacity: 0;
+  transform: scale(0.9);
+  transition: none;
+}
+
+.wheel-anchor.closing .wheel-body {
+  opacity: 0;
+  transform: scale(0.84);
+  pointer-events: none;
+  transition:
+    transform 95ms cubic-bezier(0.4, 0, 1, 1),
+    opacity 85ms ease;
+}
+
+.wheel-anchor.closed .wheel-body {
+  opacity: 0;
+  transform: scale(0.84);
+  pointer-events: none;
+  transition: none;
+}
+
+/* Subtle damped tactile "tok" settle when toggling Edit Mode (zero jitter) */
+@keyframes editTactileSettle {
+  0%   { transform: scale(1); }
+  36%  { transform: scale(0.968); }
+  100% { transform: scale(1); }
+}
+
+.wheel-anchor.mode-pulse .wheel-body {
+  animation: editTactileSettle 190ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 #radial-svg {
   position: absolute;
   inset: 0;
-  width: 100%;
-  height: 100%;
+  width: 420px;
+  height: 420px;
+  overflow: visible;
 }
 
 #slices-layer {
-  filter: drop-shadow(0 12px 26px rgba(0, 0, 0, 0.55));
+  filter: drop-shadow(0 12px 28px rgba(0, 0, 0, 0.56));
 }
 
-/* Wheel Slices (with smooth circular reflow animation) */
+/* =========================================================================
+   Wheel Slices
+   ========================================================================= */
+
 .slice {
   cursor: pointer;
   transform-box: view-box;
-  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 210ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .slice-label-wrap {
   pointer-events: none;
   transform-box: view-box;
-  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 210ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .slice.no-anim,
@@ -50,45 +121,45 @@ html, body {
 }
 
 .slice path {
-  fill: rgba(18, 18, 21, 0.9);
+  fill: rgba(18, 18, 22, 0.92);
   stroke: rgba(255, 255, 255, 0.13);
   stroke-width: 1.25;
   transition: fill 70ms ease, stroke 70ms ease, stroke-width 70ms ease;
 }
 
 .slice.hovered path {
-  fill: rgba(42, 42, 49, 0.96);
+  fill: rgba(38, 38, 46, 0.96);
   stroke: rgba(255, 255, 255, 0.88);
   stroke-width: 1.8;
 }
 
 .slice.selected path {
-  fill: rgba(44, 44, 52, 0.96);
+  fill: rgba(42, 42, 52, 0.97);
   stroke: #ffffff;
   stroke-width: 2;
 }
 
 .slice.empty-slice path {
-  fill: rgba(18, 18, 21, 0.86);
-  stroke: rgba(255, 255, 255, 0.25);
+  fill: rgba(18, 18, 22, 0.88);
+  stroke: rgba(255, 255, 255, 0.24);
   stroke-dasharray: 5 5;
 }
 
 .slice.empty-slice:hover path {
-  fill: rgba(34, 34, 40, 0.95);
+  fill: rgba(34, 34, 42, 0.95);
   stroke: #ffffff;
 }
 
 .slice.insert-ghost path {
   fill: rgba(255, 255, 255, 0.1) !important;
   stroke: rgba(255, 255, 255, 0.72) !important;
-  stroke-width: 1.7 !important;
+  stroke-width: 1.65 !important;
   stroke-dasharray: 4 4;
 }
 
 .slice.insert-ghost text,
 .slice.insert-ghost circle {
-  opacity: 0.32;
+  opacity: 0.3;
 }
 
 .slice text {
@@ -110,9 +181,22 @@ html, body {
   stroke-width: 1.2;
   stroke-dasharray: 4 5;
   pointer-events: none;
+  opacity: 0;
+  transform-box: view-box;
+  transform-origin: 210px 210px;
+  transform: scale(0.95);
+  transition: opacity 160ms ease, transform 190ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-/* Directional Pointer Stick + Tip Circle (short compass needle, GPU-composited) */
+body.edit-mode .edit-ring {
+  opacity: 1;
+  transform: scale(1);
+}
+
+/* =========================================================================
+   Directional Pointer Stick (compact needle, GPU-composited)
+   ========================================================================= */
+
 .pointer-layer {
   pointer-events: none;
   opacity: 0;
@@ -133,61 +217,120 @@ html, body {
 }
 
 .ptr-halo {
-  fill: rgba(255, 255, 255, 0.15);
+  fill: rgba(255, 255, 255, 0.14);
 }
 
 .ptr-tip {
   fill: #ffffff;
   stroke: #ffffff;
-  stroke-width: 1.6;
+  stroke-width: 1.5;
 }
 
-/* Center Hub (centered at 300, 264) */
+/* =========================================================================
+   Center Hub (Logo-free: Prominent Edit Icon -> Done Check Icon)
+   ========================================================================= */
+
 #center-hub {
   position: absolute;
-  left: 252px;
-  top: 216px;
+  left: 162px;
+  top: 162px;
   width: 96px;
   height: 96px;
   border-radius: 50%;
-  background: #ffffff;
-  border: 2px solid rgba(16, 16, 19, 0.92);
+  background: rgba(22, 22, 27, 0.96);
+  border: 1.5px solid rgba(255, 255, 255, 0.2);
+  color: #f4f4f5;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   z-index: 10;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
-  transition: background 70ms ease, border-color 70ms ease;
+  outline: none;
+  box-shadow:
+    0 6px 20px rgba(0, 0, 0, 0.5),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  transition:
+    background 100ms ease,
+    border-color 100ms ease,
+    color 100ms ease,
+    transform 130ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+#center-hub:hover {
+  background: #ffffff;
+  border-color: #ffffff;
+  color: #111114;
+  transform: scale(1.03);
+}
+
+#center-hub:active {
+  transform: scale(0.96);
 }
 
 #center-hub.previewing {
-  background: rgba(16, 16, 19, 0.96);
-  border-color: rgba(255, 255, 255, 0.6);
+  background: rgba(16, 16, 20, 0.97);
+  border-color: rgba(255, 255, 255, 0.62);
+  color: #ffffff;
+  transform: scale(1);
 }
 
-#hub-logo {
-  width: 42px;
-  height: 42px;
-  object-fit: contain;
+.hub-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
   pointer-events: none;
 }
 
-#center-hub.previewing #hub-logo {
+.hub-icon-done {
+  display: none;
+}
+
+#center-hub.previewing .hub-icon-edit,
+#center-hub.previewing .hub-icon-done {
+  display: none;
+}
+
+body.edit-mode #center-hub {
+  background: #ffffff;
+  border-color: #ffffff;
+  color: #111114;
+}
+
+body.edit-mode #center-hub:hover {
+  background: #e4e4e7;
+  border-color: #e4e4e7;
+}
+
+body.edit-mode #center-hub .hub-icon-edit {
+  display: none;
+}
+
+body.edit-mode #center-hub .hub-icon-done {
+  display: flex;
+}
+
+body.edit-mode #center-hub.previewing {
+  background: rgba(16, 16, 20, 0.97);
+  border-color: rgba(255, 255, 255, 0.62);
+  color: #ffffff;
+}
+
+body.edit-mode #center-hub.previewing .hub-icon-done {
   display: none;
 }
 
 #hub-label {
   display: none;
   color: #ffffff;
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 700;
   max-width: 82px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   text-align: center;
+  pointer-events: none;
 }
 
 #center-hub.previewing #hub-label {
@@ -197,58 +340,17 @@ html, body {
 #hub-sub {
   display: none;
   color: #a1a1aa;
-  font-size: 9px;
+  font-size: 9.5px;
   margin-top: 2px;
   max-width: 78px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  pointer-events: none;
 }
 
 #center-hub.previewing #hub-sub.has-sub {
   display: block;
-}
-
-#hub-edit-btn {
-  position: absolute;
-  bottom: 5px;
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
-  border: none;
-  background: rgba(16, 16, 19, 0.1);
-  color: #18181b;
-  font-size: 11px;
-  line-height: 22px;
-  cursor: pointer;
-  opacity: 0.45;
-  transition: opacity 80ms ease, background 80ms ease, color 80ms ease;
-}
-
-#center-hub:hover #hub-edit-btn {
-  opacity: 1;
-}
-
-#hub-edit-btn:hover {
-  background: #18181b;
-  color: #ffffff;
-}
-
-#center-hub.previewing #hub-edit-btn,
-body.edit-mode #hub-edit-btn {
-  display: none;
-}
-
-body.edit-mode #center-hub {
-  background: rgba(20, 20, 24, 0.96);
-  border-color: rgba(255, 255, 255, 0.35);
-}
-
-body.edit-mode #hub-logo {
-  filter: invert(1);
-  opacity: 0.7;
-  width: 34px;
-  height: 34px;
 }
 
 body.edit-mode .slice {
@@ -260,89 +362,150 @@ body.is-dragging * {
   cursor: grabbing !important;
 }
 
-/* Top Layout Bar (Edit Mode Only) */
+/* =========================================================================
+   Top Icon-Only Layout Bar (Anchored above wheel at popup CX, CY)
+   ========================================================================= */
+
 .layout-bar {
   position: absolute;
-  top: 48px;
-  left: 50%;
-  transform: translateX(-50%);
-  display: none;
+  top: -202px;
+  left: 0;
+  transform: translateX(-50%) translateY(8px) scale(0.95);
+  display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 5px 8px;
+  gap: 5px;
+  padding: 5px 7px;
   border-radius: 999px;
   background: rgba(16, 16, 20, 0.94);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow:
+    0 10px 26px rgba(0, 0, 0, 0.55),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06);
   z-index: 20;
+  opacity: 0;
+  pointer-events: none;
+  white-space: nowrap;
+  transition:
+    opacity 150ms ease,
+    transform 190ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-body.edit-mode .layout-bar {
-  display: flex;
+body.edit-mode .wheel-anchor:not(.closing):not(.closed) .layout-bar {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0) scale(1);
+  pointer-events: auto;
 }
 
 .bar-btn {
   border: none;
   background: rgba(255, 255, 255, 0.08);
   color: #f4f4f5;
-  height: 26px;
-  padding: 0 10px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 700;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   cursor: pointer;
-  transition: background 80ms ease, color 80ms ease;
+  transition: background 80ms ease, color 80ms ease, transform 90ms ease;
 }
 
 .bar-btn:hover {
   background: rgba(255, 255, 255, 0.2);
 }
 
+.bar-btn:active {
+  transform: scale(0.93);
+}
+
 .bar-btn.primary {
-  width: 26px;
-  padding: 0;
-  font-size: 15px;
   background: #ffffff;
-  color: #111111;
+  color: #111114;
 }
 
 .bar-btn.primary:hover {
-  opacity: 0.88;
+  background: #e4e4e7;
 }
 
-.bar-btn.done {
-  background: #ffffff;
-  color: #111111;
+.bar-btn.action {
+  background: rgba(255, 255, 255, 0.11);
+  color: #ffffff;
+}
+
+.bar-btn.action:hover {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.bar-btn.action:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.bar-btn .icon-spin {
+  display: none;
+}
+
+.bar-btn.loading .icon-split {
+  display: none;
+}
+
+.bar-btn.loading .icon-spin {
+  display: block;
+  animation: spin360 720ms linear infinite;
+}
+
+@keyframes spin360 {
+  to { transform: rotate(360deg); }
 }
 
 .bar-count {
   font-size: 11px;
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
   color: #a1a1aa;
-  padding: 0 4px;
+  padding: 0 5px;
 }
 
-/* Bottom Dock */
+.bar-sep {
+  width: 1px;
+  height: 14px;
+  background: rgba(255, 255, 255, 0.14);
+  margin: 0 1px;
+}
+
+/* =========================================================================
+   Bottom Dock (Anchored below wheel at popup CX, CY)
+   ========================================================================= */
+
 .bottom-dock {
   position: absolute;
-  left: 50%;
-  top: 438px;
-  transform: translateX(-50%);
-  width: 390px;
-  display: none;
+  left: 0;
+  top: 172px;
+  transform: translateX(-50%) translateY(-8px) scale(0.96);
+  width: 372px;
   z-index: 25;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity 150ms ease,
+    transform 190ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-body.edit-mode .bottom-dock {
-  display: block;
+body.edit-mode .wheel-anchor:not(.closing):not(.closed) .bottom-dock {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0) scale(1);
+  pointer-events: auto;
 }
 
 .dock-panel {
   display: none;
   background: rgba(16, 16, 20, 0.96);
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  border-radius: 12px;
-  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.6);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 13px;
+  box-shadow:
+    0 14px 32px rgba(0, 0, 0, 0.62),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05);
   overflow: hidden;
 }
 
@@ -355,7 +518,12 @@ body.edit-mode .bottom-dock {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 10px;
+  padding: 9px 11px;
+}
+
+.row-icon {
+  color: #71717a;
+  flex-shrink: 0;
 }
 
 #search-input,
@@ -374,7 +542,7 @@ body.edit-mode .bottom-dock {
 
 #search-input::placeholder,
 #edit-label::placeholder {
-  color: #71717a;
+  color: #63636e;
 }
 
 .color-dots {
@@ -390,8 +558,8 @@ body.edit-mode .bottom-dock {
   border-radius: 50%;
   border: 1.5px solid transparent;
   cursor: pointer;
-  opacity: 0.65;
-  transition: transform 70ms ease, opacity 70ms ease, border-color 70ms ease;
+  opacity: 0.62;
+  transition: transform 80ms ease, opacity 80ms ease, border-color 80ms ease;
 }
 
 .c-dot:hover {
@@ -406,17 +574,18 @@ body.edit-mode .bottom-dock {
 }
 
 .del-btn {
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
   border: none;
-  background: rgba(239, 68, 68, 0.15);
+  background: rgba(239, 68, 68, 0.14);
   color: #f87171;
-  font-size: 15px;
-  font-weight: 700;
-  line-height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   cursor: pointer;
   flex-shrink: 0;
+  transition: background 80ms ease, color 80ms ease;
 }
 
 .del-btn:hover {
@@ -425,7 +594,7 @@ body.edit-mode .bottom-dock {
 }
 
 .search-results {
-  max-height: 132px;
+  max-height: 140px;
   overflow-y: auto;
   border-top: 1px solid rgba(255, 255, 255, 0.08);
 }
@@ -439,20 +608,20 @@ body.edit-mode .bottom-dock {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 6px 10px;
+  padding: 6.5px 11px;
   cursor: pointer;
   transition: background 60ms ease;
 }
 
 .res-row:hover,
 .res-row.kb-active {
-  background: rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.09);
 }
 
 .res-left {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   min-width: 0;
   flex: 1;
 }
@@ -474,7 +643,7 @@ body.edit-mode .bottom-dock {
 }
 
 .res-sub {
-  font-size: 10px;
+  font-size: 10.5px;
   color: #71717a;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -484,7 +653,7 @@ body.edit-mode .bottom-dock {
 }
 
 .res-mark {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 700;
   color: #71717a;
   width: 18px;
@@ -499,6 +668,10 @@ body.edit-mode .bottom-dock {
 .res-row.registered:hover .res-mark {
   color: #f87171;
 }
+
+/* =========================================================================
+   Drag Ghost & Toast
+   ========================================================================= */
 
 .drag-ghost {
   position: fixed;
@@ -526,42 +699,15 @@ body.edit-mode .bottom-dock {
   display: flex;
 }
 
-::-webkit-scrollbar { width: 4px; }
-::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.14); border-radius: 999px; }
-::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.28); }
-
-
-.bar-sep {
-  width: 1px;
-  height: 14px;
-  background: rgba(255, 255, 255, 0.14);
-  margin: 0 2px;
-}
-
-.bar-btn.action {
-  background: rgba(255, 255, 255, 0.12);
-  color: #ffffff;
-  white-space: nowrap;
-}
-
-.bar-btn.action:hover {
-  background: rgba(255, 255, 255, 0.24);
-}
-
-.bar-btn.action:disabled {
-  opacity: 0.45;
-  cursor: wait;
-}
-
 .radial-toast {
   position: absolute;
-  top: 12px;
-  left: 50%;
-  transform: translateX(-50%) translateY(-6px);
+  top: -238px;
+  left: 0;
+  transform: translateX(-50%) translateY(4px);
   padding: 5px 12px;
   border-radius: 999px;
   background: rgba(16, 16, 20, 0.96);
-  border: 1px solid rgba(255, 255, 255, 0.22);
+  border: 1px solid rgba(255, 255, 255, 0.18);
   color: #f4f4f5;
   font-size: 11px;
   font-weight: 600;
@@ -576,3 +722,7 @@ body.edit-mode .bottom-dock {
   opacity: 1;
   transform: translateX(-50%) translateY(0);
 }
+
+::-webkit-scrollbar { width: 4px; }
+::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.14); border-radius: 999px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.28); }

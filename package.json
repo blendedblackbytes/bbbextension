@@ -1,6 +1,6 @@
 {
   "name": "bbb-extension",
-  "version": "0.6.7",
+  "version": "0.6.8",
   "description": "BBB Extension - Minimalist radial plugin menu & workflow utility for Ableton Live",
   "scripts": {
     "tauri": "tauri",
