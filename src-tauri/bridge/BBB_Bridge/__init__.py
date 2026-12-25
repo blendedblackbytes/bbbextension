@@ -1,4 +1,4 @@
-# BBB_Bridge v0.6.5 - Ableton Live Remote Script for BBB Extension
+# BBB_Bridge v0.6.6 - Ableton Live Remote Script for BBB Extension
 # Single-threaded, non-blocking UDP server (127.0.0.1:41955) running safely on Live's main thread.
 
 from __future__ import absolute_import, unicode_literals
@@ -16,7 +16,7 @@ try:
 except ImportError:
     from ableton.v2.control_surface import ControlSurface
 
-BRIDGE_VERSION = "0.6.5"
+BRIDGE_VERSION = "0.6.6"
 UDP_HOST = "127.0.0.1"
 UDP_PORT = 41955
 INSTANCE_PORT = 41956
@@ -312,12 +312,77 @@ class BBBBridge(ControlSurface):
             except Exception:
                 pass
 
-    def _filter_clip_to_pitch(self, clip, keep_pitch):
+    def _filter_clip_to_pitches(self, clip, keep_pitches):
         start_t, span_t = self._clip_time_bounds(clip)
-        if keep_pitch > 0:
-            self._remove_pitch_range(clip, 0, keep_pitch, start_t, span_t)
-        if keep_pitch < 127:
-            self._remove_pitch_range(clip, keep_pitch + 1, 127 - keep_pitch, start_t, span_t)
+        sorted_keep = sorted(set(int(p) for p in keep_pitches if 0 <= int(p) <= 127))
+        if not sorted_keep:
+            self._remove_pitch_range(clip, 0, 128, start_t, span_t)
+            return
+        cur = 0
+        for kp in sorted_keep:
+            if kp > cur:
+                self._remove_pitch_range(clip, cur, kp - cur, start_t, span_t)
+            cur = kp + 1
+        if cur <= 127:
+            self._remove_pitch_range(clip, cur, 128 - cur, start_t, span_t)
+
+    def _get_pad_choke_groups(self, pad):
+        groups = set()
+        try:
+            for ch in list(pad.chains):
+                cg = int(getattr(ch, "choke_group", 0) or 0)
+                if cg > 0:
+                    groups.add(cg)
+        except Exception:
+            pass
+        return groups
+
+    def _group_pads_by_choke(self, pads):
+        n = len(pads)
+        parent = list(range(n))
+
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def union(a, b):
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[rb] = ra
+
+        cg_owner = {}
+        for i, p in enumerate(pads):
+            for cg in self._get_pad_choke_groups(p):
+                if cg in cg_owner:
+                    union(cg_owner[cg], i)
+                else:
+                    cg_owner[cg] = i
+
+        buckets = {}
+        for i, p in enumerate(pads):
+            r = find(i)
+            if r not in buckets:
+                buckets[r] = []
+            buckets[r].append(p)
+
+        groups = []
+        for grp in buckets.values():
+            grp.sort(key=lambda p: int(p.note))
+            groups.append(grp)
+        groups.sort(key=lambda g: int(g[0].note))
+        return groups
+
+    def _format_group_track_name(self, pad_names):
+        if len(pad_names) == 1:
+            return pad_names[0]
+        if len(pad_names) == 2:
+            return "{} / {}".format(pad_names[0], pad_names[1])
+        joined3 = " / ".join(pad_names[:3])
+        if len(pad_names) == 3 and len(joined3) <= 34:
+            return joined3
+        return "{} / {} +{}".format(pad_names[0], pad_names[1], len(pad_names) - 2)
 
     def _same_live_obj(self, a, b):
         if a is None or b is None:
@@ -502,35 +567,55 @@ class BBBBridge(ControlSurface):
         orig_name = getattr(orig_track, "name", "Drum") or "Drum"
         orig_color_idx = getattr(orig_track, "color_index", None)
 
-        pad_specs = []
-        for p in target_pads:
-            note = int(p.note)
-            pname = (getattr(p, "name", "") or "").strip()
-            if not pname:
-                pname = "{} ({})".format(orig_name, note)
-            c_idx = None
-            try:
-                if len(p.chains) > 0:
-                    ci = getattr(p.chains[0], "color_index", None)
-                    if ci is not None and ci >= 0:
-                        c_idx = ci
-            except Exception:
-                pass
-            pad_specs.append((note, pname, c_idx))
+        pad_groups = self._group_pads_by_choke(target_pads)
+        if len(pad_groups) <= 1:
+            if len(target_pads) > 1:
+                return {
+                    "ok": False,
+                    "error": "single_choke_group",
+                    "message": "모든 패드가 같은 Choke 그룹이라 분리할 트랙이 1개뿐입니다.",
+                }
+            return {"ok": False, "error": "single_pad", "message": "분리할 패드가 1개뿐입니다."}
+
+        track_specs = []
+        choke_grouped_count = 0
+        for grp in pad_groups:
+            keep_notes = set()
+            pad_names = []
+            grp_color_idx = None
+            for p in grp:
+                note = int(p.note)
+                keep_notes.add(note)
+                pname = (getattr(p, "name", "") or "").strip()
+                if not pname:
+                    pname = "{} ({})".format(orig_name, note)
+                pad_names.append(pname)
+                if grp_color_idx is None:
+                    try:
+                        if len(p.chains) > 0:
+                            ci = getattr(p.chains[0], "color_index", None)
+                            if ci is not None and ci >= 0:
+                                grp_color_idx = ci
+                    except Exception:
+                        pass
+            if len(grp) > 1:
+                choke_grouped_count += 1
+            track_name = self._format_group_track_name(pad_names)
+            track_specs.append((keep_notes, track_name, grp_color_idx))
 
         song.begin_undo_step()
         try:
             # Duplicate in reverse order so new tracks appear in natural pad order right below orig_track
-            for pad_note, pad_name, pad_color_idx in reversed(pad_specs):
+            for keep_notes, track_name, track_color_idx in reversed(track_specs):
                 song.duplicate_track(orig_idx)
                 new_track = song.tracks[orig_idx + 1]
 
-                # 1. Keep only this pad inside the duplicated Drum Rack (supports nested racks)
+                # 1. Keep only pads in keep_notes (preserves choke_group interactions within track!)
                 new_rack = self._resolve_device_path(new_track, drum_path)
                 if new_rack is not None and self._is_drum_rack(new_rack):
                     for p in list(new_rack.drum_pads):
                         try:
-                            if int(p.note) != pad_note and len(p.chains) > 0:
+                            if int(p.note) not in keep_notes and len(p.chains) > 0:
                                 p.delete_all_chains()
                         except Exception:
                             pass
@@ -546,10 +631,10 @@ class BBBBridge(ControlSurface):
                 for slot in list(new_track.clip_slots):
                     try:
                         if slot.has_clip and slot.clip is not None and slot.clip.is_midi_clip:
-                            if had_midi_notes and pad_note not in self._get_clip_pitches(slot.clip):
+                            if had_midi_notes and not (self._get_clip_pitches(slot.clip) & keep_notes):
                                 slot.delete_clip()
                             else:
-                                self._filter_clip_to_pitch(slot.clip, pad_note)
+                                self._filter_clip_to_pitches(slot.clip, keep_notes)
                     except Exception:
                         pass
 
@@ -557,24 +642,24 @@ class BBBBridge(ControlSurface):
                 for clip in list(getattr(new_track, "arrangement_clips", [])):
                     try:
                         if clip is not None and clip.is_midi_clip:
-                            if had_midi_notes and pad_note not in self._get_clip_pitches(clip):
+                            if had_midi_notes and not (self._get_clip_pitches(clip) & keep_notes):
                                 try:
                                     new_track.delete_clip(clip)
                                 except Exception:
-                                    self._filter_clip_to_pitch(clip, pad_note)
+                                    self._filter_clip_to_pitches(clip, keep_notes)
                             else:
-                                self._filter_clip_to_pitch(clip, pad_note)
+                                self._filter_clip_to_pitches(clip, keep_notes)
                     except Exception:
                         pass
 
                 # 5. Name, color & unmute
                 try:
-                    new_track.name = pad_name
+                    new_track.name = track_name
                 except Exception:
                     pass
                 try:
-                    if pad_color_idx is not None:
-                        new_track.color_index = pad_color_idx
+                    if track_color_idx is not None:
+                        new_track.color_index = track_color_idx
                     elif orig_color_idx is not None:
                         new_track.color_index = orig_color_idx
                 except Exception:
@@ -593,13 +678,21 @@ class BBBBridge(ControlSurface):
             song.end_undo_step()
 
         try:
-            self.show_message("BBB: Drum Rack {} tracks split".format(len(pad_specs)))
+            if choke_grouped_count > 0:
+                self.show_message(
+                    "BBB: Drum Rack {} tracks split ({} choke grouped)".format(
+                        len(track_specs), choke_grouped_count
+                    )
+                )
+            else:
+                self.show_message("BBB: Drum Rack {} tracks split".format(len(track_specs)))
         except Exception:
             pass
         return {
             "ok": True,
-            "count": len(pad_specs),
-            "tracks": [p[1] for p in pad_specs],
+            "count": len(track_specs),
+            "choke_grouped": choke_grouped_count,
+            "tracks": [t[1] for t in track_specs],
         }
 
     # =====================================================================
