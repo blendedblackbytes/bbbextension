@@ -1,6 +1,7 @@
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
+const appVer = document.getElementById("app-ver");
 const bridgeBadge = document.getElementById("bridge-badge");
 const bridgeTxt = document.getElementById("bridge-txt");
 const bridgeHint = document.getElementById("bridge-hint");
@@ -19,6 +20,9 @@ const toastEl = document.getElementById("toast");
 
 let config = null;
 let toastTimer = null;
+let saveInFlight = false;
+let saveQueued = false;
+let queuedToastMsg = null;
 
 function toast(msg) {
   toastEl.textContent = msg;
@@ -37,12 +41,32 @@ function renderConfig() {
 }
 
 async function save(msg) {
+  if (!config) return;
+  if (msg) queuedToastMsg = msg;
+  if (saveInFlight) {
+    saveQueued = true;
+    return;
+  }
+  saveInFlight = true;
   try {
-    config = await invoke("save_config", { newConfig: config });
-    renderConfig();
-    if (msg) toast(msg);
-  } catch (e) {
-    toast(String(e));
+    do {
+      saveQueued = false;
+      const snapshot = JSON.parse(JSON.stringify(config));
+      const toastMsg = queuedToastMsg;
+      queuedToastMsg = null;
+      try {
+        const saved = await invoke("save_config", { newConfig: snapshot });
+        if (!saveQueued) {
+          config = saved;
+          renderConfig();
+        }
+        if (toastMsg) toast(toastMsg);
+      } catch (e) {
+        toast(String(e));
+      }
+    } while (saveQueued);
+  } finally {
+    saveInFlight = false;
   }
 }
 
@@ -102,26 +126,31 @@ btnLayout.addEventListener("click", async () => {
 });
 
 prefSyncAbleton.addEventListener("change", () => {
+  if (!config) return;
   config.sync_with_ableton = prefSyncAbleton.checked;
   save("저장됨");
 });
 
 prefTrigger.addEventListener("change", () => {
+  if (!config) return;
   config.trigger = prefTrigger.value;
   save("저장됨");
 });
 
 prefEsc.addEventListener("change", () => {
+  if (!config) return;
   config.esc_closes_plugin = prefEsc.checked;
   save("저장됨");
 });
 
 prefCloseAll.addEventListener("change", () => {
+  if (!config) return;
   config.close_all_shortcut = prefCloseAll.value;
   save("저장됨");
 });
 
 btnSaveLib.addEventListener("click", async () => {
+  if (!config) return;
   config.ableton_user_library = prefUserLib.value.trim() || null;
   await save("저장됨");
   checkBridge(false);
@@ -134,13 +163,20 @@ window.addEventListener("keydown", (e) => {
 });
 
 async function init() {
+  try {
+    const ver = await invoke("get_app_version");
+    if (ver && appVer) appVer.textContent = ver;
+  } catch (_) {}
+
   config = await invoke("get_config");
   renderConfig();
   checkBridge(false);
 
   await listen("config-updated", (e) => {
-    config = e.payload;
-    renderConfig();
+    if (!saveInFlight && !saveQueued) {
+      config = e.payload;
+      renderConfig();
+    }
   });
 }
 

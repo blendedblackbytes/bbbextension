@@ -1,4 +1,4 @@
-# BBB_Bridge v0.6.6 - Ableton Live Remote Script for BBB Extension
+# BBB_Bridge v0.6.7 - Ableton Live Remote Script for BBB Extension
 # Single-threaded, non-blocking UDP server (127.0.0.1:41955) running safely on Live's main thread.
 
 from __future__ import absolute_import, unicode_literals
@@ -16,12 +16,12 @@ try:
 except ImportError:
     from ableton.v2.control_surface import ControlSurface
 
-BRIDGE_VERSION = "0.6.6"
+BRIDGE_VERSION = "0.6.7"
 UDP_HOST = "127.0.0.1"
 UDP_PORT = 41955
 INSTANCE_PORT = 41956
 MAX_PACKETS_PER_TICK = 16
-MAX_BROWSER_ENTRIES = 8000
+MAX_BROWSER_ENTRIES = 12000
 
 SKIP_USER_LIB_FOLDERS = set([
     "samples",
@@ -710,19 +710,20 @@ class BBBBridge(ControlSurface):
         by_uri = {}
 
         roots = [
-            ("audio_effects", getattr(browser, "audio_effects", None), 2, False),
-            ("instruments", getattr(browser, "instruments", None), 2, False),
-            ("midi_effects", getattr(browser, "midi_effects", None), 2, False),
-            ("drums", getattr(browser, "drums", None), 2, False),
-            ("max_for_live", getattr(browser, "max_for_live", None), 3, False),
-            ("plugins", getattr(browser, "plugins", None), 4, False),
-            ("colors", getattr(browser, "colors", None), 2, False),
-            ("user_library", getattr(browser, "user_library", None), 4, True),
+            ("audio_effects", getattr(browser, "audio_effects", None), 2, False, 1500),
+            ("instruments", getattr(browser, "instruments", None), 2, False, 1500),
+            ("midi_effects", getattr(browser, "midi_effects", None), 2, False, 800),
+            ("drums", getattr(browser, "drums", None), 2, False, 1500),
+            ("max_for_live", getattr(browser, "max_for_live", None), 3, False, 1500),
+            ("plugins", getattr(browser, "plugins", None), 4, False, 4500),
+            ("colors", getattr(browser, "colors", None), 2, False, 1500),
+            ("user_library", getattr(browser, "user_library", None), 4, True, 2500),
         ]
 
-        for root_name, root_item, max_depth, skip_samples in roots:
+        for root_name, root_item, max_depth, skip_samples, root_cap in roots:
             if root_item is None or len(entries) >= MAX_BROWSER_ENTRIES:
                 continue
+            limit_for_root = min(MAX_BROWSER_ENTRIES, len(entries) + root_cap)
             self._walk_browser(
                 root_item,
                 root_name=root_name,
@@ -730,21 +731,22 @@ class BBBBridge(ControlSurface):
                 parent_loadable=False,
                 depth=max_depth,
                 skip_samples=skip_samples,
+                max_out=limit_for_root,
                 out=entries,
                 by_uri=by_uri,
             )
 
         self._cache = entries
         self._cache_by_uri = by_uri
-        self._cache_time = now
+        self._cache_time = time.time()
         return entries
 
-    def _walk_browser(self, item, root_name, ancestors, parent_loadable, depth, skip_samples, out, by_uri):
-        if len(out) >= MAX_BROWSER_ENTRIES:
+    def _walk_browser(self, item, root_name, ancestors, parent_loadable, depth, skip_samples, max_out, out, by_uri):
+        if len(out) >= max_out:
             return
         children = _safe_children(item)
         for child in children:
-            if len(out) >= MAX_BROWSER_ENTRIES:
+            if len(out) >= max_out:
                 return
             try:
                 name = getattr(child, "name", "") or ""
@@ -783,6 +785,7 @@ class BBBBridge(ControlSurface):
                     parent_loadable=(parent_loadable or is_loadable),
                     depth=depth - 1,
                     skip_samples=skip_samples,
+                    max_out=max_out,
                     out=out,
                     by_uri=by_uri,
                 )

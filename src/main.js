@@ -70,12 +70,12 @@ const dragGhostLabel = document.getElementById("drag-ghost-label");
 // State
 let config = {
   trigger: "middle_click",
-  flick_select: true,
   esc_closes_plugin: true,
   close_all_shortcut: "shift_esc",
   search_delay_ms: 350,
   load_mode: "bridge",
   fallback_to_macro: true,
+  sync_with_ableton: true,
   ableton_user_library: null,
   items: [],
 };
@@ -678,15 +678,16 @@ async function enterEditMode(initialDock = "search", alreadySized = false) {
   cancelPointerRaf();
   hidePointerStick();
   clearPreview();
+  if (!alreadySized) {
+    // Resize & center native window first to avoid a 1-frame jump on the full-monitor canvas
+    await invoke("set_editing_mode", { editing: true });
+    if (!editMode) return;
+  }
   document.body.classList.add("edit-mode");
   winW = LAYOUT_W;
   winH = LAYOUT_H;
   CX = LAYOUT_CX;
   CY = LAYOUT_CY;
-  applyCanvasGeometry();
-  if (!alreadySized) {
-    await invoke("set_editing_mode", { editing: true });
-  }
   applyCanvasGeometry();
   rebuildWheel();
   openDock(initialDock);
@@ -754,16 +755,40 @@ function findExistingIdx(searchQuery, devId, uri) {
   return config.items.findIndex((it) => (it.search_query || "").trim().toLowerCase() === q);
 }
 
-let ignoreNextConfigEvent = false;
+let pendingLocalConfigEvents = 0;
+let saveInFlight = false;
+let saveQueued = false;
 
-async function persistConfig(rebuild = true) {
+function persistConfig(rebuild = true) {
+  // Update UI immediately from local optimistic state
+  if (rebuild) rebuildWheel();
+  if (dockMode === "search") renderSearchResults();
+
+  if (saveInFlight) {
+    saveQueued = true;
+    return;
+  }
+  void flushConfigSave();
+}
+
+async function flushConfigSave() {
+  saveInFlight = true;
   try {
-    ignoreNextConfigEvent = !rebuild;
-    config = await invoke("save_config", { newConfig: config });
-    if (rebuild) rebuildWheel();
-    if (dockMode === "search") renderSearchResults();
-  } catch (_) {
-    ignoreNextConfigEvent = false;
+    do {
+      saveQueued = false;
+      const snapshot = JSON.parse(JSON.stringify(config));
+      pendingLocalConfigEvents += 1;
+      try {
+        const saved = await invoke("save_config", { newConfig: snapshot });
+        if (!saveQueued) {
+          config = saved;
+        }
+      } catch (_) {
+        pendingLocalConfigEvents = Math.max(0, pendingLocalConfigEvents - 1);
+      }
+    } while (saveQueued);
+  } finally {
+    saveInFlight = false;
   }
 }
 
@@ -857,6 +882,16 @@ async function runSearch() {
   } catch (_) {}
 }
 
+function updateSearchHighlight(scrollIntoView = false) {
+  const rows = searchResults.children;
+  for (let idx = 0; idx < rows.length; idx++) {
+    rows[idx].classList.toggle("kb-active", idx === kbIdx);
+  }
+  if (scrollIntoView && rows[kbIdx]) {
+    rows[kbIdx].scrollIntoView({ block: "nearest" });
+  }
+}
+
 function renderSearchResults() {
   searchResults.innerHTML = "";
   if (!searchItems.length) return;
@@ -893,9 +928,7 @@ function renderSearchResults() {
     row.append(left, sub, mark);
     row.addEventListener("mouseenter", () => {
       kbIdx = i;
-      searchResults.querySelectorAll(".res-row").forEach((el, idx) => {
-        el.classList.toggle("kb-active", idx === kbIdx);
-      });
+      updateSearchHighlight(false);
     });
     row.addEventListener("click", () => toggleCatalogItem(item));
     searchResults.appendChild(row);
@@ -955,8 +988,16 @@ btnSplitDrum.addEventListener("click", async () => {
 btnAdd.addEventListener("click", () => openDock("search"));
 btnPrefs.addEventListener("click", () => {
   editMode = false;
-  document.body.classList.remove("edit-mode");
-  invoke("set_editing_mode", { editing: false });
+  dragState = null;
+  selectedSlot = null;
+  dockMode = "none";
+  cancelPointerRaf();
+  hidePointerStick();
+  document.body.classList.remove("edit-mode", "is-dragging");
+  dragGhost.classList.remove("visible");
+  searchPanel.classList.remove("active");
+  editPanel.classList.remove("active");
+  clearPreview();
   invoke("open_settings");
 });
 btnDone.addEventListener("click", () => exitEditMode(true));
@@ -971,17 +1012,13 @@ searchInput.addEventListener("keydown", (e) => {
     e.preventDefault();
     if (searchItems.length) {
       kbIdx = (kbIdx + 1) % searchItems.length;
-      renderSearchResults();
-      const activeEl = searchResults.children[kbIdx];
-      if (activeEl) activeEl.scrollIntoView({ block: "nearest" });
+      updateSearchHighlight(true);
     }
   } else if (e.key === "ArrowUp") {
     e.preventDefault();
     if (searchItems.length) {
       kbIdx = (kbIdx - 1 + searchItems.length) % searchItems.length;
-      renderSearchResults();
-      const activeEl = searchResults.children[kbIdx];
-      if (activeEl) activeEl.scrollIntoView({ block: "nearest" });
+      updateSearchHighlight(true);
     }
   } else if (e.key === "Enter") {
     e.preventDefault();
@@ -1033,7 +1070,13 @@ window.addEventListener("blur", () => {
   }
 });
 
+let lastEscHandledAt = 0;
+
 function handleEscInWindow() {
+  const now = performance.now();
+  if (now - lastEscHandledAt < 50) return;
+  lastEscHandledAt = now;
+
   if (dragState && dragState.dragging) {
     finishDrag(false);
     return;
@@ -1070,13 +1113,16 @@ async function init() {
   rebuildWheel();
 
   await listen("config-updated", (event) => {
-    if (ignoreNextConfigEvent) {
-      ignoreNextConfigEvent = false;
-      config = event.payload;
+    if (pendingLocalConfigEvents > 0) {
+      pendingLocalConfigEvents -= 1;
+      if (!saveInFlight && !saveQueued) {
+        config = event.payload;
+      }
       return;
     }
     config = event.payload;
     rebuildWheel();
+    if (dockMode === "search") renderSearchResults();
   });
 
   await listen("radial-opened", (event) => {
