@@ -8,7 +8,7 @@
 </head>
 <body>
   <div id="stage">
-    <!-- Top minimal bar (visible only in Layout Mode) -->
+    <!-- Top minimal bar (Layout Mode only) -->
     <div id="layout-bar" class="layout-bar">
       <button id="btn-add" class="bar-btn primary">+</button>
       <span id="count-pill" class="bar-count">0 / 12</span>
@@ -16,8 +16,16 @@
       <button id="btn-done" class="bar-btn done">완료</button>
     </div>
 
-    <!-- Radial SVG (540x580 canvas, wheel centered at 270, 232) -->
-    <svg id="radial-svg" viewBox="0 0 540 580"></svg>
+    <!-- Radial SVG (600x620 canvas, wheel centered at 300, 264) -->
+    <svg id="radial-svg" viewBox="0 0 600 620">
+      <g id="guide-layer"></g>
+      <g id="slices-layer"></g>
+      <g id="pointer-layer" class="pointer-layer">
+        <line id="ptr-line" class="ptr-line" x1="300" y1="264" x2="300" y2="264" />
+        <circle id="ptr-halo" class="ptr-halo" cx="300" cy="264" r="10.5" />
+        <circle id="ptr-tip" class="ptr-tip" cx="300" cy="264" r="5.5" />
+      </g>
+    </svg>
 
     <!-- Center Hub -->
     <div id="center-hub">
@@ -27,9 +35,8 @@
       <button id="hub-edit-btn" title="배치 모드">✎</button>
     </div>
 
-    <!-- Bottom dock (Layout Mode only): 1-line Spotlight Search OR Inline Slot Micro-Editor -->
+    <!-- Bottom dock (Layout Mode only) -->
     <div id="bottom-dock" class="bottom-dock">
-      <!-- 1-Line Search Panel -->
       <div id="search-panel" class="dock-panel">
         <div class="search-row">
           <input id="search-input" type="text" placeholder="검색..." autocomplete="off" spellcheck="false" />
@@ -38,7 +45,6 @@
         <div id="search-results" class="search-results"></div>
       </div>
 
-      <!-- Inline Selected Slot Micro-Bar -->
       <div id="edit-panel" class="dock-panel">
         <div class="edit-row">
           <input id="edit-label" type="text" placeholder="이름" autocomplete="off" spellcheck="false" />

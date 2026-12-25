@@ -9,7 +9,6 @@ const btnCheck = document.getElementById("btn-check");
 const btnCache = document.getElementById("btn-cache");
 const btnLayout = document.getElementById("btn-layout");
 const prefTrigger = document.getElementById("pref-trigger");
-const prefFlick = document.getElementById("pref-flick");
 const prefEsc = document.getElementById("pref-esc");
 const prefCloseAll = document.getElementById("pref-close-all");
 const prefUserLib = document.getElementById("pref-userlib");
@@ -30,7 +29,6 @@ function toast(msg) {
 function renderConfig() {
   if (!config) return;
   prefTrigger.value = config.trigger || "middle_click";
-  prefFlick.checked = config.flick_select !== false;
   prefEsc.checked = Boolean(config.esc_closes_plugin);
   prefCloseAll.value = config.close_all_shortcut || "shift_esc";
   prefUserLib.value = config.ableton_user_library || "";
@@ -103,11 +101,6 @@ btnLayout.addEventListener("click", async () => {
 
 prefTrigger.addEventListener("change", () => {
   config.trigger = prefTrigger.value;
-  save("저장됨");
-});
-
-prefFlick.addEventListener("change", () => {
-  config.flick_select = prefFlick.checked;
   save("저장됨");
 });
 

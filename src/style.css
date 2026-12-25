@@ -7,8 +7,8 @@
 }
 
 html, body {
-  width: 540px;
-  height: 580px;
+  width: 600px;
+  height: 620px;
   background: transparent;
   overflow: hidden;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Pretendard", Roboto, sans-serif;
@@ -16,33 +16,47 @@ html, body {
 
 #stage {
   position: relative;
-  width: 540px;
-  height: 580px;
+  width: 600px;
+  height: 620px;
 }
 
 #radial-svg {
   position: absolute;
   inset: 0;
-  width: 540px;
-  height: 580px;
+  width: 600px;
+  height: 620px;
   filter: drop-shadow(0 12px 26px rgba(0, 0, 0, 0.55));
 }
 
-/* Wheel Slices */
+/* Wheel Slices (with smooth circular reflow animation) */
 .slice {
   cursor: pointer;
+  transform-box: view-box;
+  transform-origin: 300px 264px;
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.slice-label-wrap {
+  pointer-events: none;
+  transform-box: view-box;
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.slice.no-anim,
+.slice.no-anim .slice-label-wrap {
+  transition: none !important;
 }
 
 .slice path {
   fill: rgba(18, 18, 21, 0.9);
   stroke: rgba(255, 255, 255, 0.13);
   stroke-width: 1.25;
-  transition: fill 65ms ease, stroke 65ms ease, stroke-width 65ms ease;
+  transition: fill 70ms ease, stroke 70ms ease, stroke-width 70ms ease;
 }
 
 .slice.hovered path {
   fill: rgba(42, 42, 49, 0.96);
-  stroke: rgba(255, 255, 255, 0.85);
+  stroke: rgba(255, 255, 255, 0.88);
   stroke-width: 1.8;
 }
 
@@ -64,15 +78,15 @@ html, body {
 }
 
 .slice.insert-ghost path {
-  fill: rgba(255, 255, 255, 0.12) !important;
-  stroke: #ffffff !important;
-  stroke-width: 1.8 !important;
+  fill: rgba(255, 255, 255, 0.1) !important;
+  stroke: rgba(255, 255, 255, 0.72) !important;
+  stroke-width: 1.7 !important;
   stroke-dasharray: 4 4;
 }
 
 .slice.insert-ghost text,
 .slice.insert-ghost circle {
-  opacity: 0.45;
+  opacity: 0.32;
 }
 
 .slice text {
@@ -88,13 +102,6 @@ html, body {
   pointer-events: none;
 }
 
-.flick-ring {
-  fill: none;
-  stroke: rgba(255, 255, 255, 0.08);
-  stroke-width: 1;
-  pointer-events: none;
-}
-
 .edit-ring {
   fill: none;
   stroke: rgba(255, 255, 255, 0.22);
@@ -103,11 +110,39 @@ html, body {
   pointer-events: none;
 }
 
-/* Center Hub (centered at 270, 232) */
+/* Directional Pointer Stick + Tip Circle */
+.pointer-layer {
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 75ms ease;
+}
+
+.pointer-layer.visible {
+  opacity: 1;
+}
+
+.ptr-line {
+  stroke: rgba(255, 255, 255, 0.82);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+.ptr-halo {
+  fill: rgba(255, 255, 255, 0.14);
+}
+
+.ptr-tip {
+  fill: #ffffff;
+  stroke: #ffffff;
+  stroke-width: 1.8;
+  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.55));
+}
+
+/* Center Hub (centered at 300, 264) */
 #center-hub {
   position: absolute;
-  left: 222px;
-  top: 184px;
+  left: 252px;
+  top: 216px;
   width: 96px;
   height: 96px;
   border-radius: 50%;
@@ -125,7 +160,7 @@ html, body {
 
 #center-hub.previewing {
   background: rgba(16, 16, 19, 0.96);
-  border-color: rgba(255, 255, 255, 0.55);
+  border-color: rgba(255, 255, 255, 0.6);
 }
 
 #hub-logo {
@@ -133,7 +168,6 @@ html, body {
   height: 42px;
   object-fit: contain;
   pointer-events: none;
-  transition: transform 90ms ease, opacity 90ms ease;
 }
 
 #center-hub.previewing #hub-logo {
@@ -225,7 +259,7 @@ body.is-dragging * {
 /* Top Layout Bar (Edit Mode Only) */
 .layout-bar {
   position: absolute;
-  top: 20px;
+  top: 48px;
   left: 50%;
   transform: translateX(-50%);
   display: none;
@@ -284,11 +318,11 @@ body.edit-mode .layout-bar {
   padding: 0 4px;
 }
 
-/* Bottom Dock (1-Line Spotlight Search / Inline Slot Micro-Bar) */
+/* Bottom Dock */
 .bottom-dock {
   position: absolute;
   left: 50%;
-  top: 404px;
+  top: 438px;
   transform: translateX(-50%);
   width: 390px;
   display: none;

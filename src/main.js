@@ -2,11 +2,11 @@ const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
 const MAX_ITEMS = 12;
-const CX = 270;
-const CY = 232;
+const CX = 300;
+const CY = 264;
 const R_INNER = 50;
 const R_OUTER = 154;
-const R_FLICK = 160;
+const R_PTR_MAX = 228;
 
 const PALETTE = [
   "#e4e4e7",
@@ -30,7 +30,12 @@ const ABLETON_COLORS = [
 ];
 
 // DOM
-const svg = document.getElementById("radial-svg");
+const guideLayer = document.getElementById("guide-layer");
+const slicesLayer = document.getElementById("slices-layer");
+const pointerLayer = document.getElementById("pointer-layer");
+const ptrLine = document.getElementById("ptr-line");
+const ptrHalo = document.getElementById("ptr-halo");
+const ptrTip = document.getElementById("ptr-tip");
 const centerHub = document.getElementById("center-hub");
 const hubLabel = document.getElementById("hub-label");
 const hubSub = document.getElementById("hub-sub");
@@ -64,26 +69,29 @@ let config = {
   items: [],
 };
 
+let uidCounter = 1;
+let itemUids = []; // parallel array of runtime UIDs for config.items
+let sliceNodes = new Map(); // uid -> { g, labelWrap, angle }
+
 let editMode = false;
 let dockMode = "search"; // "search" | "edit" | "none"
 let selectedSlot = null;
 let hoveredIdx = -1;
-let flickArmed = false;
-let flickTriggered = false;
-let armTimer = null;
+let loadPending = false;
+let hubDragActive = false;
 
 // Insert drag-and-drop state
 let dragState = null;
 
 // Search state
-let searchColorFilter = null; // null | 0..6
+let searchColorFilter = null;
 let searchItems = [];
 let kbIdx = 0;
 let searchDebounce = null;
 let searchSeq = 0;
 
 // =========================================================================
-// Geometry Helpers
+// Geometry & Helpers
 // =========================================================================
 
 function polarToCartesian(cx, cy, r, angleDeg) {
@@ -146,8 +154,17 @@ function reorderInsert(arr, fromIdx, toIdx) {
   return copy;
 }
 
+function syncItemUids(count) {
+  while (itemUids.length < count) {
+    itemUids.push(uidCounter++);
+  }
+  if (itemUids.length > count) {
+    itemUids.length = count;
+  }
+}
+
 // =========================================================================
-// Center Hub Preview
+// Center Hub Preview & Directional Stick Pointer
 // =========================================================================
 
 function showPreview(label, subText) {
@@ -166,14 +183,38 @@ function clearPreview() {
   centerHub.classList.remove("previewing");
 }
 
+function hidePointerStick() {
+  pointerLayer.classList.remove("visible");
+}
+
+function updatePointerStick(deg, dist, color) {
+  const start = polarToCartesian(CX, CY, R_INNER - 2, deg);
+  const tipDist = Math.max(R_INNER + 16, Math.min(dist, R_PTR_MAX));
+  const tip = polarToCartesian(CX, CY, tipDist, deg);
+
+  ptrLine.setAttribute("x1", start.x.toFixed(2));
+  ptrLine.setAttribute("y1", start.y.toFixed(2));
+  ptrLine.setAttribute("x2", tip.x.toFixed(2));
+  ptrLine.setAttribute("y2", tip.y.toFixed(2));
+
+  ptrHalo.setAttribute("cx", tip.x.toFixed(2));
+  ptrHalo.setAttribute("cy", tip.y.toFixed(2));
+
+  ptrTip.setAttribute("cx", tip.x.toFixed(2));
+  ptrTip.setAttribute("cy", tip.y.toFixed(2));
+  ptrTip.setAttribute("fill", color || "#ffffff");
+
+  pointerLayer.classList.add("visible");
+}
+
 // =========================================================================
 // Load Item
 // =========================================================================
 
 function triggerLoadItem(item) {
-  if (!item || flickTriggered) return;
-  flickTriggered = true;
-  flickArmed = false;
+  if (!item || loadPending) return;
+  loadPending = true;
+  hidePointerStick();
   invoke("load_plugin", {
     query: item.search_query,
     label: item.label || item.search_query,
@@ -185,49 +226,54 @@ function triggerLoadItem(item) {
 }
 
 // =========================================================================
-// Radial Menu Rendering (Normal + Live Insert-Preview Drag)
+// Persistent Animated Radial Wheel Renderer
 // =========================================================================
 
-function getRenderedItems() {
-  const items = config.items || [];
-  if (
-    dragState &&
-    dragState.dragging &&
-    dragState.targetIdx !== null &&
-    dragState.targetIdx !== dragState.fromIdx
-  ) {
-    return reorderInsert(items, dragState.fromIdx, dragState.targetIdx);
-  }
-  return items;
-}
-
-function renderWheel() {
-  const items = getRenderedItems();
-  const count = items.length;
-  countPill.textContent = `${count} / ${MAX_ITEMS}`;
-  svg.innerHTML = "";
-
-  // Subtle flick boundary or edit guide ring
+function renderGuideRing() {
+  guideLayer.innerHTML = "";
   if (editMode) {
     const ring = document.createElementNS("http://www.w3.org/2000/svg", "circle");
     ring.setAttribute("class", "edit-ring");
     ring.setAttribute("cx", CX);
     ring.setAttribute("cy", CY);
     ring.setAttribute("r", String(R_OUTER + 8));
-    svg.appendChild(ring);
-  } else if (config.flick_select && count > 0) {
-    const ring = document.createElementNS("http://www.w3.org/2000/svg", "circle");
-    ring.setAttribute("class", "flick-ring");
-    ring.setAttribute("cx", CX);
-    ring.setAttribute("cy", CY);
-    ring.setAttribute("r", String(R_FLICK));
-    svg.appendChild(ring);
+    guideLayer.appendChild(ring);
   }
+}
+
+function setNodeRotation(node, targetAngleDeg, animate) {
+  if (!animate) {
+    node.g.classList.add("no-anim");
+    node.angle = targetAngleDeg;
+    node.g.style.transform = `rotate(${node.angle}deg)`;
+    node.labelWrap.style.transform = `rotate(${-node.angle}deg)`;
+    // Force reflow so subsequent changes animate cleanly
+    node.g.getBoundingClientRect();
+    node.g.classList.remove("no-anim");
+    return;
+  }
+
+  // Shortest-path angular delta across 0°/360° seam
+  const delta = ((targetAngleDeg - node.angle + 540) % 360) - 180;
+  node.angle += delta;
+  node.g.style.transform = `rotate(${node.angle}deg)`;
+  node.labelWrap.style.transform = `rotate(${-node.angle}deg)`;
+}
+
+function rebuildWheel() {
+  const items = config.items || [];
+  const count = items.length;
+  syncItemUids(count);
+  countPill.textContent = `${count} / ${MAX_ITEMS}`;
+
+  renderGuideRing();
+  slicesLayer.innerHTML = "";
+  sliceNodes.clear();
 
   // Empty wheel
   if (count === 0) {
     const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
-    g.setAttribute("class", "slice empty-slice");
+    g.setAttribute("class", "slice empty-slice no-anim");
 
     const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
     path.setAttribute("d", describeFullDonut(CX, CY, R_INNER, R_OUTER));
@@ -241,26 +287,28 @@ function renderWheel() {
     t.textContent = "+";
     g.appendChild(t);
 
-    g.addEventListener("click", () => {
+    g.addEventListener("click", (e) => {
+      e.stopPropagation();
       if (!editMode) {
         enterEditMode("search");
       } else {
         openDock("search");
       }
     });
-    svg.appendChild(g);
+    slicesLayer.appendChild(g);
     return;
   }
 
   // Single item
   if (count === 1) {
     const item = items[0];
+    const uid = itemUids[0];
     const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
-    let cls = "slice";
+    let cls = "slice no-anim";
     if (!editMode && hoveredIdx === 0) cls += " hovered";
     if (editMode && selectedSlot === 0) cls += " selected";
     g.setAttribute("class", cls);
-    g.dataset.idx = "0";
+    g.dataset.uid = String(uid);
 
     const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
     path.setAttribute("d", describeFullDonut(CX, CY, R_INNER, R_OUTER));
@@ -275,149 +323,183 @@ function renderWheel() {
     dot.setAttribute("fill", item.color || "#e4e4e7");
     g.appendChild(dot);
 
+    const labelY = CY - (R_INNER + R_OUTER) / 2 + 4;
+    const labelWrap = document.createElementNS("http://www.w3.org/2000/svg", "g");
+    labelWrap.setAttribute("class", "slice-label-wrap");
+    labelWrap.style.transformOrigin = `${CX}px ${labelY}px`;
+
     const text = document.createElementNS("http://www.w3.org/2000/svg", "text");
     text.setAttribute("x", CX);
-    text.setAttribute("y", CY - (R_INNER + R_OUTER) / 2 + 4);
+    text.setAttribute("y", labelY);
     text.setAttribute("font-size", "13");
     text.textContent = truncateLabel(item.label, 16);
-    g.appendChild(text);
+    labelWrap.appendChild(text);
+    g.appendChild(labelWrap);
 
-    g.addEventListener("click", () => {
+    g.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
       if (editMode) {
+        e.stopPropagation();
         selectSlotForEdit(0);
-      } else {
-        triggerLoadItem(item);
       }
     });
-    svg.appendChild(g);
+    g.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      if (editMode) removeSlot(0);
+    });
+
+    slicesLayer.appendChild(g);
+    sliceNodes.set(uid, { g, labelWrap, angle: 0 });
     return;
   }
 
-  // 2..12 slices
+  // 2..12 slices: draw every wedge centered at 12 o'clock (0°) and rotate via CSS transform!
   const step = 360 / count;
   const gap = count >= 10 ? 1.5 : 2.0;
   const fontSize = count >= 10 ? 10 : count >= 7 ? 11 : 12;
   const maxChars = count >= 10 ? 8 : count >= 7 ? 10 : 13;
   const textRadius = count >= 9 ? (R_INNER + R_OUTER) / 2 + 3 : (R_INNER + R_OUTER) / 2 - 2;
-
-  const ghostIdx =
-    dragState && dragState.dragging
-      ? dragState.targetIdx !== null
-        ? dragState.targetIdx
-        : dragState.fromIdx
-      : -1;
+  const wedgeD = describeArcSlice(CX, CY, R_INNER, R_OUTER, -step / 2 + gap / 2, step / 2 - gap / 2);
+  const labelY = CY - textRadius;
 
   items.forEach((item, idx) => {
-    const offset = -step / 2;
-    const startAngle = offset + idx * step + gap / 2;
-    const endAngle = offset + (idx + 1) * step - gap / 2;
-    const midAngle = (startAngle + endAngle) / 2;
+    const uid = itemUids[idx];
+    const angle = idx * step;
 
     const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
     let cls = "slice";
-    if (idx === ghostIdx) {
-      cls += " insert-ghost";
-    } else if (!editMode && hoveredIdx === idx) {
-      cls += " hovered";
-    } else if (editMode && selectedSlot === idx && !(dragState && dragState.dragging)) {
-      cls += " selected";
-    }
+    if (!editMode && hoveredIdx === idx) cls += " hovered";
+    if (editMode && selectedSlot === idx) cls += " selected";
     g.setAttribute("class", cls);
-    g.dataset.idx = String(idx);
+    g.dataset.uid = String(uid);
 
     const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-    path.setAttribute("d", describeArcSlice(CX, CY, R_INNER, R_OUTER, startAngle, endAngle));
+    path.setAttribute("d", wedgeD);
     g.appendChild(path);
 
-    const dotPos = polarToCartesian(CX, CY, R_OUTER - 13, midAngle);
     const dot = document.createElementNS("http://www.w3.org/2000/svg", "circle");
     dot.setAttribute("class", "slice-dot");
-    dot.setAttribute("cx", dotPos.x);
-    dot.setAttribute("cy", dotPos.y);
+    dot.setAttribute("cx", CX);
+    dot.setAttribute("cy", CY - (R_OUTER - 13));
     dot.setAttribute("r", "3.4");
     dot.setAttribute("fill", item.color || "#e4e4e7");
     g.appendChild(dot);
 
-    const textPos = polarToCartesian(CX, CY, textRadius, midAngle);
+    const labelWrap = document.createElementNS("http://www.w3.org/2000/svg", "g");
+    labelWrap.setAttribute("class", "slice-label-wrap");
+    labelWrap.style.transformOrigin = `${CX}px ${labelY}px`;
+
     const text = document.createElementNS("http://www.w3.org/2000/svg", "text");
-    text.setAttribute("x", textPos.x);
-    text.setAttribute("y", textPos.y);
+    text.setAttribute("x", CX);
+    text.setAttribute("y", labelY);
     text.setAttribute("font-size", String(fontSize));
     text.textContent = truncateLabel(item.label, maxChars);
-    g.appendChild(text);
+    labelWrap.appendChild(text);
+    g.appendChild(labelWrap);
 
     g.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0) return;
-      if (!editMode) {
-        triggerLoadItem(item);
-        return;
-      }
+      if (e.button !== 0 || !editMode) return;
       e.preventDefault();
+      e.stopPropagation();
+      const curIdx = itemUids.indexOf(uid);
+      if (curIdx === -1) return;
       dragState = {
-        fromIdx: idx,
-        targetIdx: idx,
+        uid,
+        fromIdx: curIdx,
+        targetIdx: curIdx,
         startX: e.clientX,
         startY: e.clientY,
         dragging: false,
-        item,
+        item: config.items[curIdx],
       };
     });
 
     g.addEventListener("contextmenu", (e) => {
       e.preventDefault();
-      if (editMode) {
-        removeSlot(idx);
-      }
+      if (!editMode) return;
+      const curIdx = itemUids.indexOf(uid);
+      if (curIdx !== -1) removeSlot(curIdx);
     });
 
-    svg.appendChild(g);
+    slicesLayer.appendChild(g);
+    const node = { g, labelWrap, angle: 0 };
+    sliceNodes.set(uid, node);
+    setNodeRotation(node, angle, false);
+  });
+}
+
+// Smoothly slide slices into their virtual or committed positions WITHOUT rebuilding DOM
+function animateSliceOrder(orderedUids, ghostUid = null) {
+  const count = orderedUids.length;
+  if (count < 2) return;
+  const step = 360 / count;
+
+  orderedUids.forEach((uid, slotIdx) => {
+    const node = sliceNodes.get(uid);
+    if (!node) return;
+    setNodeRotation(node, slotIdx * step, true);
+    node.g.classList.toggle("insert-ghost", ghostUid !== null && uid === ghostUid);
+    node.g.classList.toggle(
+      "selected",
+      ghostUid === null && editMode && selectedSlot === slotIdx
+    );
+  });
+}
+
+function syncSliceStates() {
+  itemUids.forEach((uid, idx) => {
+    const node = sliceNodes.get(uid);
+    if (!node) return;
+    node.g.classList.toggle("hovered", !editMode && idx === hoveredIdx);
+    node.g.classList.toggle(
+      "selected",
+      editMode && !(dragState && dragState.dragging) && idx === selectedSlot
+    );
   });
 }
 
 // =========================================================================
-// Normal Mode: Direction Hover & Flick/Crossing Gesture
+// Normal Mode: Infinite Directional Hover + Stick Pointer + Click Anywhere
 // =========================================================================
 
-function updateNormalHover(clientX, clientY) {
-  if (editMode || flickTriggered) return;
+function updateNormalDirection(clientX, clientY) {
+  if (editMode || loadPending) return;
   const items = config.items || [];
   const count = items.length;
-  if (count === 0) return;
+  if (count === 0) {
+    hidePointerStick();
+    return;
+  }
 
   const { deg, dist } = pointToAngleAndDist(clientX, clientY);
   if (dist <= R_INNER) {
+    hidePointerStick();
     if (hoveredIdx !== -1) {
       hoveredIdx = -1;
       clearPreview();
-      syncHoverClasses();
+      syncSliceStates();
     }
     return;
   }
 
   const idx = angleToSliceIndex(deg, count);
+  const item = items[idx];
+
   if (idx !== hoveredIdx) {
     hoveredIdx = idx;
-    const item = items[idx];
     if (item) {
       showPreview(item.label, item.vendor || "");
     }
-    syncHoverClasses();
+    syncSliceStates();
   }
 
-  // Flick / Crossing select: moving past outer edge immediately loads that slice
-  if (config.flick_select && flickArmed && dist >= R_FLICK && idx >= 0 && items[idx]) {
-    triggerLoadItem(items[idx]);
+  if (item) {
+    updatePointerStick(deg, dist, item.color || "#ffffff");
   }
-}
-
-function syncHoverClasses() {
-  svg.querySelectorAll(".slice").forEach((el) => {
-    const idx = Number(el.dataset.idx);
-    el.classList.toggle("hovered", idx === hoveredIdx);
-  });
 }
 
 document.addEventListener("pointermove", (e) => {
+  // Layout Mode: Insert Drag-and-Drop with live animated reflow
   if (dragState) {
     const moved = Math.hypot(e.clientX - dragState.startX, e.clientY - dragState.startY);
     if (!dragState.dragging && moved >= 6) {
@@ -426,19 +508,26 @@ document.addEventListener("pointermove", (e) => {
       dragGhostDot.style.background = dragState.item.color || "#e4e4e7";
       dragGhostLabel.textContent = dragState.item.label;
       dragGhost.classList.add("visible");
-      renderWheel();
+      // Highlight dragged slice as ghost immediately
+      const node = sliceNodes.get(dragState.uid);
+      if (node) {
+        node.g.classList.remove("selected");
+        node.g.classList.add("insert-ghost");
+      }
+      showPreview(dragState.item.label, `#${dragState.fromIdx + 1}`);
     }
     if (dragState.dragging) {
       dragGhost.style.left = `${e.clientX}px`;
       dragGhost.style.top = `${e.clientY}px`;
       const { deg, dist } = pointToAngleAndDist(e.clientX, e.clientY);
-      const count = config.items.length;
-      if (dist > R_INNER * 0.7 && dist < R_OUTER + 95 && count >= 2) {
+      const count = itemUids.length;
+      if (dist > R_INNER * 0.65 && dist < R_OUTER + 115 && count >= 2) {
         const nextTarget = angleToSliceIndex(deg, count);
         if (nextTarget !== dragState.targetIdx) {
           dragState.targetIdx = nextTarget;
           showPreview(dragState.item.label, `#${nextTarget + 1}`);
-          renderWheel();
+          const virtualUids = reorderInsert(itemUids, dragState.fromIdx, nextTarget);
+          animateSliceOrder(virtualUids, dragState.uid);
         }
       }
     }
@@ -446,21 +535,28 @@ document.addEventListener("pointermove", (e) => {
   }
 
   if (!editMode) {
-    updateNormalHover(e.clientX, e.clientY);
+    updateNormalDirection(e.clientX, e.clientY);
   }
 });
 
-// Ultra-fast flick safety: if cursor whips out of window before pointermove at R_FLICK
-document.addEventListener("mouseleave", (e) => {
-  if (editMode || flickTriggered || !config.flick_select || !flickArmed) return;
+// Normal mode: clicking ANYWHERE outside center hub confirms the hovered directional slice!
+document.addEventListener("pointerdown", (e) => {
+  if (editMode || e.button !== 0 || loadPending) return;
+  if (e.target && e.target.closest && e.target.closest("#hub-edit-btn")) return;
+
   const items = config.items || [];
   if (items.length === 0) return;
+
   const { deg, dist } = pointToAngleAndDist(e.clientX, e.clientY);
-  if (dist >= R_OUTER - 12) {
-    const idx = angleToSliceIndex(deg, items.length);
-    if (idx >= 0 && items[idx]) {
-      triggerLoadItem(items[idx]);
-    }
+  if (dist <= R_INNER) {
+    // Allow press-on-hub and drag-out-to-select, or plain click-on-hub to cancel
+    hubDragActive = true;
+    return;
+  }
+
+  const idx = angleToSliceIndex(deg, items.length);
+  if (idx >= 0 && items[idx]) {
+    triggerLoadItem(items[idx]);
   }
 });
 
@@ -484,29 +580,58 @@ function finishDrag(commit) {
     st.targetIdx < config.items.length
   ) {
     config.items = reorderInsert(config.items, st.fromIdx, st.targetIdx);
+    itemUids = reorderInsert(itemUids, st.fromIdx, st.targetIdx);
     selectedSlot = st.targetIdx;
-    persistConfig();
+    // Slices are already at their animated target positions — just clear ghost & save!
+    animateSliceOrder(itemUids, null);
+    persistConfig(false);
   } else {
-    renderWheel();
+    // Smoothly glide everything back to original slots on cancel
+    animateSliceOrder(itemUids, null);
   }
 }
 
-window.addEventListener("pointerup", () => finishDrag(true));
-window.addEventListener("pointercancel", () => finishDrag(false));
+window.addEventListener("pointerup", (e) => {
+  if (dragState) {
+    finishDrag(true);
+    return;
+  }
+  if (hubDragActive) {
+    hubDragActive = false;
+    if (!editMode && !loadPending) {
+      const { deg, dist } = pointToAngleAndDist(e.clientX, e.clientY);
+      const items = config.items || [];
+      if (dist > R_INNER && items.length > 0) {
+        const idx = angleToSliceIndex(deg, items.length);
+        if (idx >= 0 && items[idx]) {
+          triggerLoadItem(items[idx]);
+          return;
+        }
+      }
+      invoke("hide_menu");
+    }
+  }
+});
+
+window.addEventListener("pointercancel", () => {
+  hubDragActive = false;
+  finishDrag(false);
+});
 
 // =========================================================================
-// Layout Mode & Bottom Dock (1-Line Spotlight Search + Inline Micro-Editor)
+// Layout Mode & Bottom Dock
 // =========================================================================
 
 function enterEditMode(initialDock = "search") {
   editMode = true;
-  flickArmed = false;
-  flickTriggered = false;
+  loadPending = false;
+  hubDragActive = false;
   hoveredIdx = -1;
+  hidePointerStick();
   clearPreview();
   document.body.classList.add("edit-mode");
   invoke("set_editing_mode", { editing: true });
-  renderWheel();
+  rebuildWheel();
   openDock(initialDock);
 }
 
@@ -515,6 +640,7 @@ function exitEditMode(hideAfter = true) {
   dragState = null;
   selectedSlot = null;
   dockMode = "none";
+  hidePointerStick();
   document.body.classList.remove("edit-mode", "is-dragging");
   dragGhost.classList.remove("visible");
   searchPanel.classList.remove("active");
@@ -524,7 +650,7 @@ function exitEditMode(hideAfter = true) {
   if (hideAfter) {
     invoke("hide_menu");
   } else {
-    renderWheel();
+    rebuildWheel();
   }
 }
 
@@ -535,7 +661,7 @@ function openDock(mode) {
 
   if (mode === "search") {
     selectedSlot = null;
-    renderWheel();
+    syncSliceStates();
     renderSearchColorDots();
     searchInput.focus();
     searchInput.select();
@@ -544,7 +670,7 @@ function openDock(mode) {
     const item = config.items[selectedSlot];
     editLabel.value = item.label || "";
     renderEditColorDots(item.color || PALETTE[0]);
-    renderWheel();
+    syncSliceStates();
   }
 }
 
@@ -570,17 +696,23 @@ function findExistingIdx(searchQuery, devId, uri) {
   return config.items.findIndex((it) => (it.search_query || "").trim().toLowerCase() === q);
 }
 
-async function persistConfig() {
+let ignoreNextConfigEvent = false;
+
+async function persistConfig(rebuild = true) {
   try {
+    ignoreNextConfigEvent = !rebuild;
     config = await invoke("save_config", { newConfig: config });
-    renderWheel();
+    if (rebuild) rebuildWheel();
     if (dockMode === "search") renderSearchResults();
-  } catch (_) {}
+  } catch (_) {
+    ignoreNextConfigEvent = false;
+  }
 }
 
 function removeSlot(idx) {
   if (idx < 0 || idx >= config.items.length) return;
   config.items.splice(idx, 1);
+  itemUids.splice(idx, 1);
   if (config.items.length === 0) {
     selectedSlot = null;
     if (editMode) openDock("search");
@@ -592,7 +724,7 @@ function removeSlot(idx) {
       selectedSlot -= 1;
     }
   }
-  persistConfig();
+  persistConfig(true);
 }
 
 function toggleCatalogItem(cat) {
@@ -612,10 +744,10 @@ function toggleCatalogItem(cat) {
     vendor: cat.vendor || null,
     uri: cat.uri || null,
   });
-  persistConfig();
+  itemUids.push(uidCounter++);
+  persistConfig(true);
 }
 
-// Color Filter Dots (Search)
 function renderSearchColorDots() {
   colorDots.innerHTML = "";
   ABLETON_COLORS.forEach((hex, idx) => {
@@ -631,7 +763,6 @@ function renderSearchColorDots() {
   });
 }
 
-// Color Picker Dots (Inline Slot Edit)
 function renderEditColorDots(activeHex) {
   editColors.innerHTML = "";
   PALETTE.forEach((hex) => {
@@ -642,7 +773,7 @@ function renderEditColorDots(activeHex) {
       if (selectedSlot === null || !config.items[selectedSlot]) return;
       config.items[selectedSlot].color = hex;
       renderEditColorDots(hex);
-      persistConfig();
+      persistConfig(true);
     });
     editColors.appendChild(d);
   });
@@ -717,6 +848,9 @@ function renderSearchResults() {
 // Event Bindings
 // =========================================================================
 
+hubEditBtn.addEventListener("pointerdown", (e) => {
+  e.stopPropagation();
+});
 hubEditBtn.addEventListener("click", (e) => {
   e.stopPropagation();
   enterEditMode("search");
@@ -725,8 +859,6 @@ hubEditBtn.addEventListener("click", (e) => {
 centerHub.addEventListener("click", () => {
   if (editMode) {
     openDock("search");
-  } else {
-    invoke("hide_menu");
   }
 });
 
@@ -793,7 +925,7 @@ function commitLabelEdit() {
   const val = editLabel.value.trim();
   if (val && val !== config.items[selectedSlot].label) {
     config.items[selectedSlot].label = val;
-    persistConfig();
+    persistConfig(true);
   }
 }
 
@@ -812,6 +944,7 @@ btnSlotDel.addEventListener("click", () => {
 
 window.addEventListener("blur", () => {
   if (!editMode) {
+    hidePointerStick();
     invoke("hide_menu");
   }
 });
@@ -833,6 +966,7 @@ function handleEscInWindow() {
     exitEditMode(true);
     return;
   }
+  hidePointerStick();
   invoke("hide_menu");
 }
 
@@ -849,19 +983,24 @@ window.addEventListener("keydown", (e) => {
 
 async function init() {
   config = await invoke("get_config");
-  renderWheel();
+  rebuildWheel();
 
   await listen("config-updated", (event) => {
+    if (ignoreNextConfigEvent) {
+      ignoreNextConfigEvent = false;
+      config = event.payload;
+      return;
+    }
     config = event.payload;
-    renderWheel();
+    rebuildWheel();
   });
 
   await listen("radial-opened", (event) => {
     const isEdit = Boolean(event.payload && event.payload.edit);
-    clearTimeout(armTimer);
-    flickArmed = false;
-    flickTriggered = false;
+    loadPending = false;
+    hubDragActive = false;
     hoveredIdx = -1;
+    hidePointerStick();
     clearPreview();
 
     if (isEdit) {
@@ -871,10 +1010,7 @@ async function init() {
       document.body.classList.remove("edit-mode", "is-dragging");
       searchPanel.classList.remove("active");
       editPanel.classList.remove("active");
-      renderWheel();
-      armTimer = setTimeout(() => {
-        flickArmed = true;
-      }, 90);
+      rebuildWheel();
     }
   });
 
@@ -882,7 +1018,6 @@ async function init() {
     handleEscInWindow();
   });
 
-  // OS File Explorer / Finder drag-and-drop (.adg / .adv / .amxd / .vstpreset)
   await listen("files-dropped", (event) => {
     if (!editMode) return;
     const dropped = event.payload || [];
@@ -899,9 +1034,10 @@ async function init() {
         vendor: null,
         uri: null,
       });
+      itemUids.push(uidCounter++);
       added = true;
     }
-    if (added) persistConfig();
+    if (added) persistConfig(true);
   });
 }
 

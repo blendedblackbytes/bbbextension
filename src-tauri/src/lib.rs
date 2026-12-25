@@ -17,8 +17,8 @@ use tauri::{
 };
 
 pub const MAX_ITEMS: usize = 12;
-const RADIAL_CENTER_X: f64 = 270.0;
-const RADIAL_CENTER_Y: f64 = 232.0;
+const RADIAL_CENTER_X: f64 = 300.0;
+const RADIAL_CENTER_Y: f64 = 264.0;
 
 const BRIDGE_ADDR: &str = "127.0.0.1:41955";
 const BRIDGE_SCRIPT_PY: &str = include_str!("../bridge/BBB_Bridge/__init__.py");
