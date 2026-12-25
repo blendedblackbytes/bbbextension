@@ -42,7 +42,10 @@ const hubSub = document.getElementById("hub-sub");
 const hubEditBtn = document.getElementById("hub-edit-btn");
 const btnAdd = document.getElementById("btn-add");
 const countPill = document.getElementById("count-pill");
+const btnSplitDrum = document.getElementById("btn-split-drum");
 const btnPrefs = document.getElementById("btn-prefs");
+const radialToast = document.getElementById("radial-toast");
+let toastTimer = null;
 const btnDone = document.getElementById("btn-done");
 const searchPanel = document.getElementById("search-panel");
 const searchInput = document.getElementById("search-input");
@@ -862,10 +865,35 @@ centerHub.addEventListener("click", () => {
   }
 });
 
-centerHub.addEventListener("contextmenu", (e) => {
-  e.preventDefault();
+document.addEventListener("contextmenu", (e) => {
   if (!editMode) {
+    e.preventDefault();
     enterEditMode("search");
+  }
+});
+
+function showRadialToast(msg) {
+  radialToast.textContent = msg;
+  radialToast.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => radialToast.classList.remove("show"), 2000);
+}
+
+btnSplitDrum.addEventListener("click", async () => {
+  if (btnSplitDrum.disabled) return;
+  btnSplitDrum.disabled = true;
+  const origText = btnSplitDrum.textContent;
+  btnSplitDrum.textContent = "분리 중...";
+  try {
+    const res = await invoke("split_drum_rack");
+    if (!res.ok) {
+      showRadialToast(res.message || "분리 실패");
+    }
+  } catch (err) {
+    showRadialToast(String(err));
+  } finally {
+    btnSplitDrum.disabled = false;
+    btnSplitDrum.textContent = origText;
   }
 });
 

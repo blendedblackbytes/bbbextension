@@ -524,3 +524,50 @@ body.edit-mode .bottom-dock {
 ::-webkit-scrollbar { width: 4px; }
 ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.14); border-radius: 999px; }
 ::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.28); }
+
+
+.bar-sep {
+  width: 1px;
+  height: 14px;
+  background: rgba(255, 255, 255, 0.14);
+  margin: 0 2px;
+}
+
+.bar-btn.action {
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+  white-space: nowrap;
+}
+
+.bar-btn.action:hover {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+.bar-btn.action:disabled {
+  opacity: 0.45;
+  cursor: wait;
+}
+
+.radial-toast {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%) translateY(-6px);
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(16, 16, 20, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  color: #f4f4f5;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 60;
+  transition: opacity 130ms ease, transform 130ms ease;
+}
+
+.radial-toast.show {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}

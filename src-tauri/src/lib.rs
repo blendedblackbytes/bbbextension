@@ -3,7 +3,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::net::UdpSocket;
+use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -21,6 +21,7 @@ const RADIAL_CENTER_X: f64 = 300.0;
 const RADIAL_CENTER_Y: f64 = 264.0;
 
 const BRIDGE_ADDR: &str = "127.0.0.1:41955";
+const INSTANCE_LOCK_ADDR: &str = "127.0.0.1:41956";
 const BRIDGE_SCRIPT_PY: &str = include_str!("../bridge/BBB_Bridge/__init__.py");
 
 const ABLETON_COLOR_HEX: [&str; 7] = [
@@ -131,6 +132,8 @@ pub struct AppConfig {
     pub load_mode: String, // "bridge" | "macro"
     #[serde(default = "default_true")]
     pub fallback_to_macro: bool,
+    #[serde(default = "default_true")]
+    pub sync_with_ableton: bool,
     #[serde(default)]
     pub ableton_user_library: Option<String>,
     pub items: Vec<PluginItem>,
@@ -146,10 +149,17 @@ impl Default for AppConfig {
             search_delay_ms: 350,
             load_mode: "bridge".to_string(),
             fallback_to_macro: true,
+            sync_with_ableton: true,
             ableton_user_library: None,
             items: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActionResult {
+    pub ok: bool,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -204,6 +214,7 @@ struct HookAtomics {
     trigger_mode: AtomicU8, // 0 = middle_click, 1 = alt_right_click
     esc_closes_plugin: AtomicBool,
     close_all_mode: AtomicU8, // 0 = shift_esc, 1 = hold_esc, 2 = disabled
+    sync_with_ableton: AtomicBool,
     // Click gesture tracking
     mid_down_active: AtomicBool,
     mid_down_x: AtomicI64,
@@ -232,6 +243,7 @@ impl HookAtomics {
             trigger_mode: AtomicU8::new(0),
             esc_closes_plugin: AtomicBool::new(true),
             close_all_mode: AtomicU8::new(0),
+            sync_with_ableton: AtomicBool::new(true),
             mid_down_active: AtomicBool::new(false),
             mid_down_x: AtomicI64::new(0),
             mid_down_y: AtomicI64::new(0),
@@ -256,6 +268,7 @@ impl HookAtomics {
             _ => 0,
         };
         self.close_all_mode.store(cam, Ordering::Relaxed);
+        self.sync_with_ableton.store(cfg.sync_with_ableton, Ordering::Relaxed);
     }
 
     fn elapsed_ms(&self) -> u64 {
@@ -275,6 +288,7 @@ struct AppState {
     catalog_cache: Mutex<Option<(Instant, Vec<CatalogItem>)>>,
     atomics: Arc<HookAtomics>,
     mru: Arc<Mutex<MruState>>,
+    _instance_guard: TcpListener,
 }
 
 enum HookAction {
@@ -365,6 +379,24 @@ fn bridge_script_target_path(custom_user_library: Option<&str>) -> Option<PathBu
     })
 }
 
+fn sync_bridge_meta(cfg: &AppConfig) {
+    if let Some(script_path) = bridge_script_target_path(cfg.ableton_user_library.as_deref()) {
+        if let Some(dir) = script_path.parent() {
+            if dir.exists() {
+                if let Ok(exe) = std::env::current_exe() {
+                    let meta = serde_json::json!({
+                        "exe_path": exe.to_string_lossy().to_string(),
+                        "sync_with_ableton": cfg.sync_with_ableton,
+                    });
+                    if let Ok(text) = serde_json::to_string_pretty(&meta) {
+                        let _ = fs::write(dir.join("bridge_meta.json"), text);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn compute_bridge_status(custom_user_library: Option<&str>) -> BridgeStatus {
     let target = bridge_script_target_path(custom_user_library);
     let (installed, up_to_date) = match &target {
@@ -447,6 +479,42 @@ fn execute_plugin_load(
 // =========================================================================
 // OS-Specific Window Detection, MRU Stack & Fallback Keyboard Input
 // =========================================================================
+
+#[cfg(windows)]
+fn is_ableton_running() -> bool {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetWindowTextW,
+    };
+
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let mut class_buf = [0u16; 128];
+        let clen = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+        if clen > 0 {
+            let cname = String::from_utf16_lossy(&class_buf[..clen as usize]);
+            if cname.contains("Ableton Live Window Class") {
+                *(lparam as *mut bool) = true;
+                return 0;
+            }
+        }
+        let mut title_buf = [0u16; 128];
+        let tlen = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+        if tlen > 0 {
+            let title = String::from_utf16_lossy(&title_buf[..tlen as usize]);
+            if title.contains("Ableton Live") {
+                *(lparam as *mut bool) = true;
+                return 0;
+            }
+        }
+        1
+    }
+
+    unsafe {
+        let mut found = false;
+        EnumWindows(Some(cb), (&mut found as *mut bool) as LPARAM);
+        found
+    }
+}
 
 #[cfg(windows)]
 fn is_ableton_active() -> bool {
@@ -900,6 +968,16 @@ fn trigger_ableton_browser_load(query: &str, delay_ms: u64, result_index: u32) {
 }
 
 #[cfg(target_os = "macos")]
+fn is_ableton_running() -> bool {
+    use std::process::Command;
+    Command::new("pgrep")
+        .args(["-x", "Live"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
 fn is_ableton_active() -> bool {
     use std::process::Command;
     if let Ok(out) = Command::new("osascript")
@@ -1038,6 +1116,10 @@ fn trigger_ableton_browser_load(query: &str, delay_ms: u64, result_index: u32) {
     }
 }
 
+#[cfg(not(any(windows, target_os = "macos")))]
+fn is_ableton_running() -> bool {
+    false
+}
 #[cfg(not(any(windows, target_os = "macos")))]
 fn is_ableton_active() -> bool {
     true
@@ -1823,6 +1905,7 @@ fn save_config(
         *cfg = new_config.clone();
     }
     state.atomics.sync_from_config(&new_config);
+    sync_bridge_meta(&new_config);
     *state.catalog_cache.lock().unwrap() = None;
     let _ = app.emit("config-updated", new_config.clone());
     Ok(new_config)
@@ -1891,18 +1974,63 @@ async fn get_bridge_status(state: tauri::State<'_, Arc<AppState>>) -> Result<Bri
 async fn install_ableton_bridge(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<BridgeStatus, String> {
-    let custom_lib = state.config.lock().unwrap().ableton_user_library.clone();
+    let cfg_snapshot = state.config.lock().unwrap().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let target = bridge_script_target_path(custom_lib.as_deref())
+        let custom_lib = cfg_snapshot.ableton_user_library.as_deref();
+        let target = bridge_script_target_path(custom_lib)
             .ok_or_else(|| "User Library 경로를 찾을 수 없습니다.".to_string())?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         fs::write(&target, BRIDGE_SCRIPT_PY).map_err(|e| e.to_string())?;
-        Ok(compute_bridge_status(custom_lib.as_deref()))
+        sync_bridge_meta(&cfg_snapshot);
+        Ok(compute_bridge_status(custom_lib))
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn split_drum_rack(
+    app: AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<ActionResult, String> {
+    let atomics = Arc::clone(&state.atomics);
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        match bridge_udp_request(&serde_json::json!({ "cmd": "split_drum_rack" }), 12000) {
+            Ok(resp) => {
+                let ok = resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                if ok {
+                    let count = resp.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+                    ActionResult {
+                        ok: true,
+                        message: format!("{}개 트랙 분리 완료", count),
+                    }
+                } else {
+                    let msg = resp
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("드럼 랙을 분리할 수 없습니다.");
+                    ActionResult {
+                        ok: false,
+                        message: msg.to_string(),
+                    }
+                }
+            }
+            Err(_) => ActionResult {
+                ok: false,
+                message: "Ableton 브릿지 미연결".to_string(),
+            },
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if res.ok {
+        hide_radial_window(&app, &atomics);
+        focus_ableton_main_window();
+    }
+    Ok(res)
 }
 
 #[tauri::command]
@@ -2113,13 +2241,24 @@ fn load_plugin(
 // =========================================================================
 
 pub fn run() {
+    // Single-instance guard so Ableton auto-launch never creates duplicate processes
+    let instance_guard = match TcpListener::bind(INSTANCE_LOCK_ADDR) {
+        Ok(l) => l,
+        Err(_) => return,
+    };
+
+    let launched_from_ableton = std::env::args().any(|a| a == "--from-ableton");
     let (initial_config, is_first_run) = load_or_create_config();
+    sync_bridge_meta(&initial_config);
+
     let bridge_installed_at_start =
         bridge_script_target_path(initial_config.ableton_user_library.as_deref())
             .map(|p| p.exists())
             .unwrap_or(false);
-    let open_settings_on_start = is_first_run || !bridge_installed_at_start;
-    let open_layout_on_start = !open_settings_on_start && initial_config.items.is_empty();
+    let open_settings_on_start =
+        !launched_from_ableton && (is_first_run || !bridge_installed_at_start);
+    let open_layout_on_start =
+        !launched_from_ableton && !open_settings_on_start && initial_config.items.is_empty();
 
     let atomics = Arc::new(HookAtomics::new(&initial_config));
     let mru = Arc::new(Mutex::new(MruState::default()));
@@ -2129,6 +2268,7 @@ pub fn run() {
         catalog_cache: Mutex::new(None),
         atomics: Arc::clone(&atomics),
         mru: Arc::clone(&mru),
+        _instance_guard: instance_guard,
     });
 
     let state_for_win = Arc::clone(&state);
@@ -2143,6 +2283,7 @@ pub fn run() {
             get_bridge_status,
             install_ableton_bridge,
             refresh_bridge_cache,
+            split_drum_rack,
             search_catalog,
             hide_menu,
             hide_settings,
@@ -2223,6 +2364,38 @@ pub fn run() {
                 open_settings_window(app.handle(), &state_for_setup.atomics);
             } else if open_layout_on_start {
                 show_radial_layout_mode(app.handle(), &state_for_setup.atomics);
+            }
+
+            // 0. Ableton Live process watchdog (auto-exit when Ableton closes)
+            {
+                let app_watchdog = app.handle().clone();
+                let atomics_watchdog = Arc::clone(&state_for_setup.atomics);
+                thread::spawn(move || {
+                    let mut saw_ableton = launched_from_ableton;
+                    let mut absent_ticks: u8 = 0;
+                    loop {
+                        thread::sleep(Duration::from_millis(1500));
+                        let running = is_ableton_running();
+                        if running {
+                            saw_ableton = true;
+                            absent_ticks = 0;
+                        } else if saw_ableton
+                            && atomics_watchdog.sync_with_ableton.load(Ordering::Relaxed)
+                        {
+                            let busy = atomics_watchdog.settings_visible.load(Ordering::Relaxed)
+                                || atomics_watchdog.editing_mode.load(Ordering::Relaxed);
+                            if !busy {
+                                absent_ticks = absent_ticks.saturating_add(1);
+                                if absent_ticks >= 2 {
+                                    app_watchdog.exit(0);
+                                    break;
+                                }
+                            } else {
+                                absent_ticks = 0;
+                            }
+                        }
+                    }
+                });
             }
 
             // 1. Background MRU plugin tracker (Windows): EnumWindows runs OUTSIDE all locks

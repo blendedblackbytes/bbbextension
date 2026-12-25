@@ -8,6 +8,7 @@ const btnInstall = document.getElementById("btn-install");
 const btnCheck = document.getElementById("btn-check");
 const btnCache = document.getElementById("btn-cache");
 const btnLayout = document.getElementById("btn-layout");
+const prefSyncAbleton = document.getElementById("pref-sync-ableton");
 const prefTrigger = document.getElementById("pref-trigger");
 const prefEsc = document.getElementById("pref-esc");
 const prefCloseAll = document.getElementById("pref-close-all");
@@ -28,6 +29,7 @@ function toast(msg) {
 
 function renderConfig() {
   if (!config) return;
+  prefSyncAbleton.checked = config.sync_with_ableton !== false;
   prefTrigger.value = config.trigger || "middle_click";
   prefEsc.checked = Boolean(config.esc_closes_plugin);
   prefCloseAll.value = config.close_all_shortcut || "shift_esc";
@@ -97,6 +99,11 @@ btnCache.addEventListener("click", async () => {
 btnLayout.addEventListener("click", async () => {
   await invoke("hide_settings");
   await invoke("open_layout_mode");
+});
+
+prefSyncAbleton.addEventListener("change", () => {
+  config.sync_with_ableton = prefSyncAbleton.checked;
+  save("저장됨");
 });
 
 prefTrigger.addEventListener("change", () => {

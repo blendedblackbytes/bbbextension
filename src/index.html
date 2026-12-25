@@ -12,6 +12,8 @@
     <div id="layout-bar" class="layout-bar">
       <button id="btn-add" class="bar-btn primary">+</button>
       <span id="count-pill" class="bar-count">0 / 12</span>
+      <span class="bar-sep"></span>
+      <button id="btn-split-drum" class="bar-btn action" title="선택된 Drum Rack을 개별 MIDI 트랙으로 분리">드럼 분리</button>
       <button id="btn-prefs" class="bar-btn" title="설정">⚙</button>
       <button id="btn-done" class="bar-btn done">완료</button>
     </div>
@@ -59,6 +61,7 @@
       <span id="drag-ghost-dot" class="dot"></span>
       <span id="drag-ghost-label"></span>
     </div>
+    <div id="radial-toast" class="radial-toast"></div>
   </div>
   <script src="main.js"></script>
 </body>

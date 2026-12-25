@@ -1,10 +1,13 @@
-# BBB_Bridge v0.6.0 - Ableton Live Remote Script for BBB Extension
+# BBB_Bridge v0.6.2 - Ableton Live Remote Script for BBB Extension
 # Single-threaded, non-blocking UDP server (127.0.0.1:41955) running safely on Live's main thread.
 
 from __future__ import absolute_import, unicode_literals
 import errno
 import json
+import os
 import socket
+import subprocess
+import sys
 import time
 
 try:
@@ -12,9 +15,10 @@ try:
 except ImportError:
     from ableton.v2.control_surface import ControlSurface
 
-BRIDGE_VERSION = "0.6.0"
+BRIDGE_VERSION = "0.6.2"
 UDP_HOST = "127.0.0.1"
 UDP_PORT = 41955
+INSTANCE_PORT = 41956
 MAX_PACKETS_PER_TICK = 16
 MAX_BROWSER_ENTRIES = 8000
 
@@ -67,6 +71,23 @@ def _safe_children(item):
         return []
 
 
+def _is_extension_running():
+    s = None
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(0.05)
+        s.connect((UDP_HOST, INSTANCE_PORT))
+        return True
+    except Exception:
+        return False
+    finally:
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
 class BBBBridge(ControlSurface):
     def __init__(self, c_instance):
         super(BBBBridge, self).__init__(c_instance)
@@ -78,6 +99,7 @@ class BBBBridge(ControlSurface):
         self._live_version = self._read_live_version()
 
         self._start_udp_socket()
+        self._maybe_launch_extension()
         try:
             self.schedule_message(1, self._poll_tick)
         except Exception:
@@ -87,6 +109,41 @@ class BBBBridge(ControlSurface):
             self.log_message("BBB_Bridge v{}: listening on {}:{}".format(BRIDGE_VERSION, UDP_HOST, UDP_PORT))
         except Exception:
             pass
+
+    def _maybe_launch_extension(self):
+        try:
+            meta_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bridge_meta.json")
+            if not os.path.exists(meta_path):
+                return
+            with open(meta_path, "r") as f:
+                meta = json.loads(f.read())
+            if not meta.get("sync_with_ableton", True):
+                return
+            exe_path = (meta.get("exe_path") or "").strip()
+            if not exe_path or not os.path.exists(exe_path):
+                return
+            if _is_extension_running():
+                return
+
+            if sys.platform.startswith("win"):
+                # DETACHED_PROCESS (0x00000008) | CREATE_NO_WINDOW (0x08000000)
+                subprocess.Popen(
+                    [exe_path, "--from-ableton"],
+                    creationflags=0x08000008,
+                    close_fds=True,
+                )
+            elif sys.platform == "darwin":
+                marker = ".app/Contents/MacOS/"
+                if marker in exe_path:
+                    bundle = exe_path.split(marker, 1)[0] + ".app"
+                    subprocess.Popen(["open", "-g", "-a", bundle, "--args", "--from-ableton"])
+                else:
+                    subprocess.Popen([exe_path, "--from-ableton"], close_fds=True)
+            else:
+                subprocess.Popen([exe_path, "--from-ableton"], close_fds=True)
+            self._log("Auto-launched BBB Extension: {}".format(exe_path))
+        except Exception as e:
+            self._log("Auto-launch skipped: {}".format(e))
 
     def _read_live_version(self):
         try:
@@ -164,7 +221,7 @@ class BBBBridge(ControlSurface):
                 res = self._handle_command(payload)
             except Exception as e:
                 self._log("Command error: {}".format(e))
-                res = {"ok": False, "error": str(e)}
+                res = {"ok": False, "error": str(e), "message": str(e)}
             self._send_reply(addr, res)
 
     def _handle_command(self, payload):
@@ -184,7 +241,252 @@ class BBBBridge(ControlSurface):
             return self._cmd_search(payload)
         if cmd == "load":
             return self._cmd_load_item(payload)
+        if cmd == "split_drum_rack":
+            return self._cmd_split_drum_rack()
         return {"ok": False, "error": "unknown_cmd"}
+
+    # =====================================================================
+    # Drum Rack -> Individual MIDI Tracks Splitter (Single Ctrl+Z Undo)
+    # =====================================================================
+
+    def _clip_time_bounds(self, clip):
+        start_m = float(getattr(clip, "start_marker", 0.0) or 0.0)
+        loop_s = float(getattr(clip, "loop_start", 0.0) or 0.0)
+        length = float(getattr(clip, "length", 0.0) or 0.0)
+        end_m = float(getattr(clip, "end_marker", 0.0) or 0.0)
+        loop_e = float(getattr(clip, "loop_end", 0.0) or 0.0)
+        start_t = min(0.0, start_m, loop_s)
+        end_t = max(length, end_m, loop_e, 64.0)
+        span_t = max(1.0, (end_t - start_t) + 64.0)
+        return start_t, span_t
+
+    def _get_clip_pitches(self, clip):
+        pitches = set()
+        start_t, span_t = self._clip_time_bounds(clip)
+        if hasattr(clip, "get_notes_extended"):
+            notes = None
+            try:
+                notes = clip.get_notes_extended(0, 128, start_t, span_t)
+            except Exception:
+                try:
+                    notes = clip.get_notes_extended(0, 128, 0.0, span_t)
+                except Exception:
+                    notes = None
+            if notes is not None:
+                for n in notes:
+                    try:
+                        pitches.add(int(n.pitch))
+                    except Exception:
+                        pass
+                return pitches
+        if hasattr(clip, "get_notes"):
+            try:
+                raw_notes = clip.get_notes(0.0, 0, span_t, 128)
+                for n in raw_notes:
+                    pitches.add(int(n[0]))
+            except Exception:
+                pass
+        return pitches
+
+    def _remove_pitch_range(self, clip, from_pitch, pitch_span, start_t, span_t):
+        if pitch_span <= 0:
+            return
+        if hasattr(clip, "remove_notes_extended"):
+            try:
+                clip.remove_notes_extended(from_pitch, pitch_span, start_t, span_t)
+                return
+            except Exception:
+                pass
+            try:
+                clip.remove_notes_extended(from_pitch, pitch_span, 0.0, span_t)
+                return
+            except Exception:
+                pass
+        if hasattr(clip, "remove_notes"):
+            try:
+                clip.remove_notes(0.0, from_pitch, span_t, pitch_span)
+            except Exception:
+                pass
+
+    def _filter_clip_to_pitch(self, clip, keep_pitch):
+        start_t, span_t = self._clip_time_bounds(clip)
+        if keep_pitch > 0:
+            self._remove_pitch_range(clip, 0, keep_pitch, start_t, span_t)
+        if keep_pitch < 127:
+            self._remove_pitch_range(clip, keep_pitch + 1, 127 - keep_pitch, start_t, span_t)
+
+    def _cmd_split_drum_rack(self):
+        song = self.song()
+        orig_track = song.view.selected_track
+        if orig_track is None:
+            return {"ok": False, "error": "no_track", "message": "선택된 트랙이 없습니다."}
+
+        tracks = list(song.tracks)
+        orig_idx = -1
+        for i, t in enumerate(tracks):
+            if t == orig_track:
+                orig_idx = i
+                break
+
+        if orig_idx < 0 or not getattr(orig_track, "has_midi_input", False):
+            return {"ok": False, "error": "not_midi_track", "message": "Drum Rack MIDI 트랙을 선택하세요."}
+
+        drum_rack = None
+        drum_rack_idx = -1
+        for i, dev in enumerate(list(orig_track.devices)):
+            if getattr(dev, "can_have_drum_pads", False):
+                drum_rack = dev
+                drum_rack_idx = i
+                break
+
+        if drum_rack is None:
+            return {"ok": False, "error": "no_drum_rack", "message": "선택된 트랙에 Drum Rack이 없습니다."}
+
+        populated_pads = []
+        for p in list(drum_rack.drum_pads):
+            try:
+                if len(p.chains) > 0:
+                    populated_pads.append(p)
+            except Exception:
+                continue
+
+        if len(populated_pads) == 0:
+            return {"ok": False, "error": "empty_drum_rack", "message": "비어 있는 Drum Rack입니다."}
+        if len(populated_pads) == 1:
+            return {"ok": False, "error": "single_pad", "message": "분리할 패드가 1개뿐입니다."}
+
+        # Collect all MIDI pitches used in Session + Arrangement clips on this track
+        used_pitches = set()
+        for slot in list(orig_track.clip_slots):
+            try:
+                if slot.has_clip and slot.clip is not None and slot.clip.is_midi_clip:
+                    used_pitches.update(self._get_clip_pitches(slot.clip))
+            except Exception:
+                continue
+        for clip in list(getattr(orig_track, "arrangement_clips", [])):
+            try:
+                if clip is not None and clip.is_midi_clip:
+                    used_pitches.update(self._get_clip_pitches(clip))
+            except Exception:
+                continue
+
+        active_pads = [p for p in populated_pads if int(p.note) in used_pitches]
+        if len(active_pads) > 0:
+            target_pads = active_pads
+            had_midi_notes = True
+        else:
+            target_pads = populated_pads
+            had_midi_notes = False
+
+        target_pads.sort(key=lambda p: int(p.note))
+
+        orig_name = getattr(orig_track, "name", "Drum") or "Drum"
+        orig_color_idx = getattr(orig_track, "color_index", None)
+
+        pad_specs = []
+        for p in target_pads:
+            note = int(p.note)
+            pname = (getattr(p, "name", "") or "").strip()
+            if not pname:
+                pname = "{} ({})".format(orig_name, note)
+            c_idx = None
+            try:
+                if len(p.chains) > 0:
+                    ci = getattr(p.chains[0], "color_index", None)
+                    if ci is not None and ci >= 0:
+                        c_idx = ci
+            except Exception:
+                pass
+            pad_specs.append((note, pname, c_idx))
+
+        song.begin_undo_step()
+        try:
+            # Duplicate in reverse order so new tracks appear in natural pad order right below orig_track
+            for pad_note, pad_name, pad_color_idx in reversed(pad_specs):
+                song.duplicate_track(orig_idx)
+                new_track = song.tracks[orig_idx + 1]
+
+                # 1. Keep only this pad inside the duplicated Drum Rack
+                if drum_rack_idx < len(new_track.devices):
+                    new_rack = new_track.devices[drum_rack_idx]
+                    if getattr(new_rack, "can_have_drum_pads", False):
+                        for p in list(new_rack.drum_pads):
+                            try:
+                                if int(p.note) != pad_note and len(p.chains) > 0:
+                                    p.delete_all_chains()
+                            except Exception:
+                                pass
+
+                # 2. Remove post-rack bus effects on split tracks (kept intact on muted original)
+                for dev_i in range(len(new_track.devices) - 1, drum_rack_idx, -1):
+                    try:
+                        new_track.delete_device(dev_i)
+                    except Exception:
+                        pass
+
+                # 3. Clean Session MIDI clips
+                for slot in list(new_track.clip_slots):
+                    try:
+                        if slot.has_clip and slot.clip is not None and slot.clip.is_midi_clip:
+                            if had_midi_notes and pad_note not in self._get_clip_pitches(slot.clip):
+                                slot.delete_clip()
+                            else:
+                                self._filter_clip_to_pitch(slot.clip, pad_note)
+                    except Exception:
+                        pass
+
+                # 4. Clean Arrangement MIDI clips
+                for clip in list(getattr(new_track, "arrangement_clips", [])):
+                    try:
+                        if clip is not None and clip.is_midi_clip:
+                            if had_midi_notes and pad_note not in self._get_clip_pitches(clip):
+                                try:
+                                    new_track.delete_clip(clip)
+                                except Exception:
+                                    self._filter_clip_to_pitch(clip, pad_note)
+                            else:
+                                self._filter_clip_to_pitch(clip, pad_note)
+                    except Exception:
+                        pass
+
+                # 5. Name, color & unmute
+                try:
+                    new_track.name = pad_name
+                except Exception:
+                    pass
+                try:
+                    if pad_color_idx is not None:
+                        new_track.color_index = pad_color_idx
+                    elif orig_color_idx is not None:
+                        new_track.color_index = orig_color_idx
+                except Exception:
+                    pass
+                try:
+                    new_track.mute = False
+                except Exception:
+                    pass
+
+            # Mute original track to prevent doubled output
+            try:
+                orig_track.mute = True
+            except Exception:
+                pass
+        finally:
+            song.end_undo_step()
+
+        try:
+            self.show_message("BBB: Drum Rack {} tracks split".format(len(pad_specs)))
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "count": len(pad_specs),
+            "tracks": [p[1] for p in pad_specs],
+        }
+
+    # =====================================================================
+    # Browser Tree Search & Direct Load
+    # =====================================================================
 
     def _get_browser_entries(self, force_refresh=False):
         now = time.time()
@@ -402,7 +704,6 @@ class BBBBridge(ControlSurface):
         t0 = time.time()
         browser = self.application().browser
 
-        # 1. Exact URI direct load (zero ambiguity!)
         if uri:
             self._get_browser_entries(force_refresh=False)
             target = self._cache_by_uri.get(uri)
@@ -425,7 +726,6 @@ class BBBBridge(ControlSurface):
                         "elapsed_ms": elapsed_ms,
                     }
                 except Exception:
-                    # Stale item -> refresh once and retry
                     self._get_browser_entries(force_refresh=True)
                     target = self._cache_by_uri.get(uri)
                     if target is not None:
@@ -439,7 +739,6 @@ class BBBBridge(ControlSurface):
                             "elapsed_ms": elapsed_ms,
                         }
 
-        # 2. dev_id / query ranked search
         candidates = self._find_candidates(query, label, dev_id, vendor, force_refresh=False)
         if not candidates:
             candidates = self._find_candidates(query, label, dev_id, vendor, force_refresh=True)
