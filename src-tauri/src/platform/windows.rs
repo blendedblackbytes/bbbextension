@@ -15,9 +15,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VK_BACK, VK_CONTROL, VK_DOWN, VK_RETURN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, SetForegroundWindow,
-    GWL_STYLE, GW_OWNER, WM_CLOSE, WS_CAPTION, WS_CHILD,
+    AllowSetForegroundWindow, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow,
+    GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+    PostMessageW, SetForegroundWindow, GWL_STYLE, GW_OWNER, WM_CLOSE, WS_CAPTION, WS_CHILD,
 };
 
 const PID_CACHE_TTL: Duration = Duration::from_millis(750);
@@ -190,6 +190,11 @@ pub fn focus_ableton_main_window() {
             ctx.fallback
         };
         if !target.is_null() {
+            let mut target_pid: u32 = 0;
+            GetWindowThreadProcessId(target, &mut target_pid);
+            if target_pid != 0 {
+                AllowSetForegroundWindow(target_pid);
+            }
             SetForegroundWindow(target);
         }
     }
@@ -373,8 +378,20 @@ fn post_close_hwnd(hwnd_id: usize) {
     }
 }
 
+fn is_focus_vacuum_with_ableton_running() -> bool {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
+            return !cached_ableton_pids(false).is_empty();
+        }
+        false
+    }
+}
+
 pub fn close_top_plugin_window_mru(mru_lock: &Arc<Mutex<MruState>>) -> bool {
-    if !is_ableton_active() || is_ableton_modal_dialog_focused() {
+    if (!is_ableton_active() && !is_focus_vacuum_with_ableton_running())
+        || is_ableton_modal_dialog_focused()
+    {
         return false;
     }
     // Enumerate Win32 windows OUTSIDE any mutex lock
@@ -399,7 +416,9 @@ pub fn close_top_plugin_window_mru(mru_lock: &Arc<Mutex<MruState>>) -> bool {
 }
 
 pub fn close_all_plugin_windows(mru_lock: &Arc<Mutex<MruState>>) -> usize {
-    if !is_ableton_active() || is_ableton_modal_dialog_focused() {
+    if (!is_ableton_active() && !is_focus_vacuum_with_ableton_running())
+        || is_ableton_modal_dialog_focused()
+    {
         return 0;
     }
     let (open_z, fg) = enumerate_ableton_plugin_hwnds();

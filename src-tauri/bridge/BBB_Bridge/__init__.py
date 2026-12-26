@@ -1,4 +1,4 @@
-# BBB_Bridge v0.6.8 - Ableton Live Remote Script for BBB Extension
+# BBB_Bridge v0.6.9 - Ableton Live Remote Script for BBB Extension
 # Single-threaded, non-blocking UDP server (127.0.0.1:41955) running safely on Live's main thread.
 
 from __future__ import absolute_import, unicode_literals
@@ -16,7 +16,7 @@ try:
 except ImportError:
     from ableton.v2.control_surface import ControlSurface
 
-BRIDGE_VERSION = "0.6.8"
+BRIDGE_VERSION = "0.6.9"
 UDP_HOST = "127.0.0.1"
 UDP_PORT = 41955
 INSTANCE_PORT = 41956

@@ -117,7 +117,9 @@ pub fn execute_plugin_load(
 
         match bridge_udp_request(&payload, 2600) {
             Ok(resp) if resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) => {
-                platform::focus_ableton_main_window();
+                if !platform::is_ableton_active() {
+                    platform::focus_ableton_main_window();
+                }
                 return;
             }
             Ok(_) => {

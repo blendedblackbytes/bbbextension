@@ -1,3 +1,4 @@
+use crate::platform;
 use crate::state::{lock_unpoison, HookAtomics};
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
@@ -26,6 +27,10 @@ pub fn hide_radial_window(app: &AppHandle, atomics: &HookAtomics) {
     atomics.radial_visible.store(false, Ordering::Relaxed);
     atomics.editing_mode.store(false, Ordering::Relaxed);
     if let Some(win) = app.get_webview_window("radial") {
+        // If radial currently owns focus, cleanly hand foreground back to Ableton before hiding
+        if win.is_focused().unwrap_or(false) {
+            platform::focus_ableton_main_window();
+        }
         let _ = win.hide();
     }
 }

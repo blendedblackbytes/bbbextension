@@ -334,9 +334,11 @@ pub fn load_plugin(
     };
     let idx = result_index.unwrap_or(1).clamp(1, 15);
 
-    // Mark hidden immediately; WebView plays the crisp collapse-to-center animation then invokes hide_menu
+    // Hand foreground focus back to Ableton immediately while radial still owns foreground rights
+    // (critical for slower-loading plugins like ShaperBox so Ableton doesn't lose focus mid-load)
     state.atomics.radial_visible.store(false, Ordering::Relaxed);
     state.atomics.editing_mode.store(false, Ordering::Relaxed);
+    platform::focus_ableton_main_window();
 
     thread::spawn(move || {
         execute_plugin_load(

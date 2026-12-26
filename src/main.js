@@ -321,8 +321,7 @@ function updatePointerStick(deg, dist, color) {
 function triggerLoadItem(item) {
   if (!item || loadPending || closing) return;
   loadPending = true;
-  cancelPointerRaf();
-  hidePointerStick();
+  closeMenuAnimated(true);
   invoke("load_plugin", {
     query: item.search_query,
     label: item.label || item.search_query,
@@ -331,7 +330,6 @@ function triggerLoadItem(item) {
     uri: item.uri || null,
     resultIndex: item.result_index || 1,
   });
-  closeMenuAnimated(true);
 }
 
 // =========================================================================
